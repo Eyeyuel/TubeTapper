@@ -1,11 +1,32 @@
-# Virtual environment
+# Virtual environments
 .venv/
 env/
 venv/
+ENV/
 
 # Environment variables & secrets
 .env
+.env.*
+!.env.example
 *.env.local
+*.env.*.local
+
+# Authentication, credentials & cookies
+cookies.txt
+cookies*.txt
+*cookies*.txt
+secrets/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.cert
+nginx/ssl/*.crt
+nginx/ssl/*.key
+nginx/ssl/*.pem
+nginx/ssl/*.csr
+!nginx/ssl/.gitkeep
 
 # Ephemeral download directory & media files
 downloads/
@@ -13,6 +34,11 @@ downloads/
 *.m4a
 *.webm
 *.mp4
+*.mkv
+*.opus
+*.ogg
+*.wav
+*.flac
 *.jpg
 *.jpeg
 *.png
@@ -26,7 +52,6 @@ __pycache__/
 build/
 develop-eggs/
 dist/
-downloads/
 eggs/
 .eggs/
 lib/
@@ -39,11 +64,30 @@ wheels/
 .installed.cfg
 *.egg
 
-# Testing & linting
+# Testing, coverage & linting
 .pytest_cache/
 .coverage
 htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
 
-# Local databases
+# Local databases & logs
 *.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+
+# Operating System & IDE artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local internal documentation & planning
+docs/
 
