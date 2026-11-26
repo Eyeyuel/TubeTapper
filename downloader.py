@@ -383,6 +383,7 @@ class AudioDownloader:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
+                timeout=30,
             )
             if output_thumb_path.exists() and output_thumb_path.stat().st_size > 0:
                 logger.debug(f"Successfully extracted Telegram thumbnail: {output_thumb_path}")

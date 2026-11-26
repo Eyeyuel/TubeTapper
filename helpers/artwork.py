@@ -14,6 +14,26 @@ from helpers.logger import setup_logger
 
 logger = setup_logger("artwork")
 
+async def _await_subprocess_with_timeout(
+    proc: asyncio.subprocess.Process,
+    input_bytes: Optional[bytes] = None,
+    timeout: float = 20.0,
+) -> None:
+    """Awaits subprocess completion with a strict timeout, killing the process if hung."""
+    try:
+        if input_bytes is not None:
+            await asyncio.wait_for(proc.communicate(input=input_bytes), timeout=timeout)
+        else:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            pass
+        raise
+
+
 async def crop_to_square_jpeg_async(source_input: str, output_path: Path) -> Optional[str]:
     """Crops an image or video/audio cover to a 1:1 centered square JPEG (320x320) for Telegram."""
     try:
@@ -34,7 +54,7 @@ async def crop_to_square_jpeg_async(source_input: str, output_path: Path) -> Opt
                             stdout=asyncio.subprocess.DEVNULL,
                             stderr=asyncio.subprocess.DEVNULL,
                         )
-                        await proc.communicate(input=resp.content)
+                        await _await_subprocess_with_timeout(proc, input_bytes=resp.content, timeout=20.0)
                         if output_path.exists() and output_path.stat().st_size > 0:
                             return str(output_path)
             except Exception as exc:
@@ -48,7 +68,7 @@ async def crop_to_square_jpeg_async(source_input: str, output_path: Path) -> Opt
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await proc.wait()
+        await _await_subprocess_with_timeout(proc, timeout=20.0)
         if output_path.exists() and output_path.stat().st_size > 0:
             return str(output_path)
     except Exception as exc:
@@ -190,15 +210,53 @@ def resolve_album_art(
     ))
 
 
+def _embed_with_mutagen(
+    mp3_path: Path,
+    art_path: Path,
+    title: str,
+    artist: str,
+) -> bool:
+    """Embeds ID3v2.3 tags and front cover artwork in-place via mutagen (<1ms, zero file copy)."""
+    from mutagen.id3 import APIC, TIT2, TPE1
+    from mutagen.mp3 import MP3
+
+    audio = MP3(str(mp3_path))
+    if audio.tags is None:
+        audio.add_tags()
+    tags = audio.tags
+    tags.delall("APIC")
+    tags["TIT2"] = TIT2(encoding=3, text=title)
+    tags["TPE1"] = TPE1(encoding=3, text=artist)
+    mime = "image/png" if art_path.suffix.lower() == ".png" else "image/jpeg"
+    tags["APIC"] = APIC(
+        encoding=3,
+        mime=mime,
+        type=3,
+        desc="Cover (front)",
+        data=art_path.read_bytes(),
+    )
+    audio.save(v2_version=3)
+    return True
+
+
 def embed_metadata_and_artwork_to_mp3(
     mp3_path: Path,
     art_path: Path,
     title: str,
     artist: str,
 ) -> bool:
-    """Embeds ID3v2 tags (title, artist) and front cover art into MP3 file via FFmpeg."""
-    if not mp3_path.exists() or not art_path.exists():
+    """Embeds ID3v2 tags (title, artist) and front cover art in-place via mutagen, with FFmpeg fallback."""
+    if not mp3_path.exists() or not art_path.exists() or art_path.stat().st_size == 0:
         return False
+
+    try:
+        if _embed_with_mutagen(mp3_path, art_path, title, artist):
+            logger.debug(
+                f"Embedded metadata and cover art in-place via mutagen for {mp3_path.name}"
+            )
+            return True
+    except Exception as exc:
+        logger.debug(f"Mutagen ID3 tagging skipped ({exc}); falling back to FFmpeg.")
 
     temp_mp3 = mp3_path.with_name(f"{mp3_path.stem}_tagged.mp3")
     cmd = [
@@ -232,6 +290,7 @@ def embed_metadata_and_artwork_to_mp3(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            timeout=30,
         )
         if res.returncode == 0 and temp_mp3.exists() and temp_mp3.stat().st_size > 0:
             temp_mp3.replace(mp3_path)

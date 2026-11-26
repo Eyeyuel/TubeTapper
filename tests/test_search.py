@@ -14,11 +14,12 @@ def test_build_search_keyboard():
         {"id": "vid456", "title": "Track Two With a Very Long Name That Exceeds The Limit", "duration": 60},
     ]
     kb = build_search_keyboard(results)
-    assert len(kb.inline_keyboard) == 2
+    assert len(kb.inline_keyboard) == 3
     assert "vid123" in kb.inline_keyboard[0][0].callback_data
     assert "Track One" in kb.inline_keyboard[0][0].text
     assert "(3:05)" in kb.inline_keyboard[0][0].text
     assert "dl:vid456" == kb.inline_keyboard[1][0].callback_data
+    assert kb.inline_keyboard[2][0].callback_data == "cb:dismiss"
 
 
 def test_search_youtube_extractor():
@@ -106,3 +107,20 @@ async def test_handle_message_falls_back_to_search():
     with patch("bot.execute_search", new_callable=AsyncMock) as mock_exec:
         await handle_message(mock_update, mock_context)
         mock_exec.assert_called_once_with("Bohemian Rhapsody Queen", mock_update, mock_context)
+
+
+@pytest.mark.asyncio
+async def test_execute_search_escapes_markdown_special_characters():
+    """Verify search queries containing Markdown special chars are safely escaped."""
+    mock_update = MagicMock()
+    mock_status = MagicMock()
+    mock_status.edit_text = AsyncMock()
+    mock_update.effective_message.reply_text = AsyncMock(return_value=mock_status)
+    mock_context = MagicMock()
+
+    with patch.object(AudioDownloader, "search_youtube", return_value=[]):
+        await execute_search("Song_Name *Remix*", mock_update, mock_context)
+
+    reply_text = mock_update.effective_message.reply_text.call_args[0][0]
+    assert "Song\\_Name" in reply_text
+    assert "\\*Remix\\*" in reply_text

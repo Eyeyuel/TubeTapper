@@ -1,6 +1,7 @@
 """Telegram Bot application for YouTube to Telegram Music Downloader with safeguards and access control."""
 
 import asyncio
+from collections import OrderedDict
 from contextlib import nullcontext
 import hashlib
 import os
@@ -19,7 +20,6 @@ from telegram import (
     MenuButtonCommands,
     Update,
 )
-from telegram.constants import ChatAction
 from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
@@ -38,6 +38,12 @@ from config import config
 from downloader import AudioDownloader, format_download_error, get_short_error_reason
 from helpers.cache import cache_manager
 from helpers.cleanup import cleanup_orphaned_downloads
+from helpers.delivery import (
+    build_delivery_switch_keyboard,
+    deliver_cached_media,
+    send_upload_action_safe,
+    upload_and_cache_media,
+)
 from helpers.logger import setup_logger
 from helpers.progress import (
     render_progress_bar,
@@ -69,19 +75,71 @@ YOUTUBE_URL_REGEX = re.compile(
 # Registry of active playlist cancellation events keyed by chat_id
 ACTIVE_PLAYLIST_CANCELLATIONS: Dict[int, asyncio.Event] = {}
 
-# In-memory mapping for long playlist URLs to stay well within Telegram's 64-byte callback_data limit
-PENDING_PLAYLIST_URLS: Dict[str, str] = {}
+# Bounded LRU mapping for long playlist URLs (keeps callback_data within Telegram's 64-byte limit)
+MAX_PENDING_PLAYLIST_URLS = 500
+PENDING_PLAYLIST_URLS: OrderedDict[str, str] = OrderedDict()
+
+# Bounded LRU registry tracking the latest open menu message ID per chat_id
+MAX_ACTIVE_MENUS = 1000
+ACTIVE_MENU_MESSAGES: OrderedDict[int, int] = OrderedDict()
+
+
+def _track_active_menu(chat_id: int, message_id: int) -> None:
+    """Records the active menu message ID for a chat with bounded LRU eviction."""
+    ACTIVE_MENU_MESSAGES[chat_id] = message_id
+    ACTIVE_MENU_MESSAGES.move_to_end(chat_id)
+    while len(ACTIVE_MENU_MESSAGES) > MAX_ACTIVE_MENUS:
+        ACTIVE_MENU_MESSAGES.popitem(last=False)
+
+
+async def _safe_delete_by_id(bot: Any, chat_id: int, message_id: int) -> None:
+    """Safely deletes a message by chat_id and message_id without raising on errors."""
+    if not bot or not isinstance(chat_id, int) or not isinstance(message_id, int):
+        return
+    try:
+        coro = bot.delete_message(chat_id=chat_id, message_id=message_id)
+        if asyncio.iscoroutine(coro):
+            await coro
+    except Exception as exc:
+        logger.debug(f"Could not delete message {message_id} in chat {chat_id}: {exc}")
+
+
+async def store_pending_playlist_url(pl_key: str, url: str) -> None:
+    """Stores a playlist URL in Redis (1h TTL) with a bounded in-memory LRU fallback."""
+    PENDING_PLAYLIST_URLS[pl_key] = url
+    PENDING_PLAYLIST_URLS.move_to_end(pl_key)
+    while len(PENDING_PLAYLIST_URLS) > MAX_PENDING_PLAYLIST_URLS:
+        PENDING_PLAYLIST_URLS.popitem(last=False)
+
+    if cache_manager.is_redis_active and getattr(cache_manager, "_redis_client", None):
+        try:
+            await cache_manager._redis_client.set(f"tubetapper:pl_url:{pl_key}", url, ex=3600)
+        except Exception as exc:
+            logger.debug(f"Redis store_pending_playlist_url notice: {exc}")
+
+
+async def resolve_pending_playlist_url(pl_key: str) -> str:
+    """Resolves a playlist URL from memory or Redis, falling back to canonical YouTube playlist URL."""
+    url = PENDING_PLAYLIST_URLS.get(pl_key)
+    if url:
+        PENDING_PLAYLIST_URLS.move_to_end(pl_key)
+        return url
+
+    if cache_manager.is_redis_active and getattr(cache_manager, "_redis_client", None):
+        try:
+            redis_url = await cache_manager._redis_client.get(f"tubetapper:pl_url:{pl_key}")
+            if redis_url:
+                return redis_url.decode("utf-8") if isinstance(redis_url, bytes) else str(redis_url)
+        except Exception as exc:
+            logger.debug(f"Redis resolve_pending_playlist_url notice: {exc}")
+
+    from urllib.parse import quote
+    return f"https://www.youtube.com/playlist?list={quote(pl_key, safe='')}"
 
 
 async def send_upload_action(context: ContextTypes.DEFAULT_TYPE, chat_id: int, is_video: bool = False) -> None:
     """Sends native Telegram chat action 'uploading audio/video...' safely."""
-    try:
-        action = ChatAction.UPLOAD_VIDEO if is_video else ChatAction.UPLOAD_VOICE
-        action_coro = context.bot.send_chat_action(chat_id=chat_id, action=action)
-        if asyncio.iscoroutine(action_coro):
-            await action_coro
-    except Exception as exc:
-        logger.debug(f"send_chat_action notice error (non-fatal): {exc}")
+    await send_upload_action_safe(context.bot, chat_id, is_video=is_video)
 
 
 async def get_user_preferences(user_id: int) -> Tuple[str, str, str]:
@@ -215,12 +273,17 @@ def build_settings_keyboard(
                 style="success" if vid == "mp4_1080" else None,
             ),
         ],
+        # Section 4: Navigation & Close
+        [
+            InlineKeyboardButton("🏠 Home", callback_data="cmd_start"),
+            InlineKeyboardButton("✖️ Close", callback_data="cb:dismiss"),
+        ],
     ]
     return InlineKeyboardMarkup(keyboard)
 
 
 def build_format_picker_keyboard(media_id: str, is_playlist: bool = False) -> InlineKeyboardMarkup:
-    """Builds interactive 6-button keyboard for selecting audio or video resolution."""
+    """Builds interactive 6-button keyboard for selecting audio or video resolution, with Cancel."""
     prefix = "plfmt" if is_playlist else "fmt"
     keyboard = [
         [
@@ -233,33 +296,15 @@ def build_format_picker_keyboard(media_id: str, is_playlist: bool = False) -> In
             InlineKeyboardButton("🎬 720p HD", callback_data=f"{prefix}:mp4_720:{media_id}", style="primary"),
             InlineKeyboardButton("🎬 1080p FHD", callback_data=f"{prefix}:mp4_1080:{media_id}"),
         ],
+        [
+            InlineKeyboardButton("✖️ Cancel", callback_data="cb:dismiss"),
+        ],
     ]
     return InlineKeyboardMarkup(keyboard)
 
 
-def build_delivery_switch_keyboard(
-    video_id: str,
-    current_format: str,
-    default_audio: str = "mp3_320",
-    default_video: str = "mp4_720",
-) -> Optional[InlineKeyboardMarkup]:
-    """Builds a 1-tap quick switch button attached to delivered media."""
-    if not video_id:
-        return None
-    if current_format.startswith("mp4"):
-        aud_label = "🎧 Extract MP3 (320k)" if default_audio == "mp3_320" else f"🎵 Extract Audio ({default_audio})"
-        return InlineKeyboardMarkup([
-            [InlineKeyboardButton(aud_label, callback_data=f"fmt:{default_audio}:{video_id}", style="primary")]
-        ])
-    else:
-        vid_label = "🎬 Get Video (720p HD)" if default_video == "mp4_720" else f"🎬 Get Video ({default_video.replace('mp4_', '')}p)"
-        return InlineKeyboardMarkup([
-            [InlineKeyboardButton(vid_label, callback_data=f"fmt:{default_video}:{video_id}", style="primary")]
-        ])
-
-
 def build_search_keyboard(results: List[Dict[str, Any]]) -> InlineKeyboardMarkup:
-    """Builds an inline keyboard of up to 5 search results."""
+    """Builds an inline keyboard of up to 5 search results with a Cancel button."""
     keyboard = []
     for item in results:
         title = item.get("title", "Unknown Track")
@@ -267,6 +312,8 @@ def build_search_keyboard(results: List[Dict[str, Any]]) -> InlineKeyboardMarkup
         dur_str = f" ({duration // 60}:{duration % 60:02d})" if duration else ""
         btn_text = f"🎵 {title[:48]}{dur_str}"
         keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"dl:{item['id']}")])
+    if keyboard:
+        keyboard.append([InlineKeyboardButton("✖️ Cancel", callback_data="cb:dismiss")])
     return InlineKeyboardMarkup(keyboard)
 
 
@@ -327,12 +374,8 @@ def restricted(func: Optional[Callable] = None, *, check_rate_limit: bool = True
     return decorator
 
 
-@restricted(check_rate_limit=False)
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Sends a welcome message explaining bot usage."""
-    if not update.effective_message:
-        return
-
+def _build_start_panel() -> Tuple[str, InlineKeyboardMarkup]:
+    """Builds the Home (/start) panel text and navigation keyboard."""
     text = (
         "🎵 *Welcome to TubeTapper Music Downloader!* 🎧\n\n"
         "Just paste a YouTube link here, or type the name of a song to search for it!\n\n"
@@ -341,40 +384,44 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     keyboard = [
         [
             InlineKeyboardButton("⚙️ Settings", callback_data="cmd_settings"),
+            InlineKeyboardButton("📊 Status", callback_data="cmd_status"),
+        ],
+        [
             InlineKeyboardButton("🆘 Help", callback_data="cmd_help"),
-        ]
+            InlineKeyboardButton("✖️ Close", callback_data="cb:dismiss"),
+        ],
     ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.effective_message.reply_text(text, parse_mode="Markdown", reply_markup=reply_markup)
+    return text, InlineKeyboardMarkup(keyboard)
 
 
-@restricted(check_rate_limit=False)
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Provides user instructions, limitations, and help."""
-    if not update.effective_message:
-        return
-
+def _build_help_panel() -> Tuple[str, InlineKeyboardMarkup]:
+    """Builds the Help panel text and navigation keyboard."""
     text = (
-        "ℹ️ *How to Use This Bot:*\n\n"
-        "• *Search:* Just type any song or artist name (e.g. `Queen Bohemian Rhapsody`).\n"
-        "• *Links:* Send any YouTube video or playlist link.\n"
-        "• *Quality:* Use /settings to switch between MP3 and Native M4A.\n\n"
-        "> ⚠️ *Important:* YouTube 'My Mix' links change dynamically. To get a fixed playlist, save the mix to your library first.\n\n"
+        "ℹ️ *How to Use TubeTapper:*\n\n"
+        "• *Search:* Type any song or artist name (e.g. `Queen Bohemian Rhapsody`) or use `/search`.\n"
+        "• *Links:* Paste any YouTube video, Shorts, playlist, or Radio Mix URL.\n"
+        "• *Formats:* Audio in *MP3 (192k / 320k HQ)* or *Native M4A*; Video & Shorts in *MP4 (480p / 720p HD / 1080p FHD)*.\n"
+        "• *Settings:* Use /settings to switch modes (`Smart Auto`, `Ask Every Time`, `Always Audio`, `Always Video`).\n\n"
+        "> ⚠️ *Important:* YouTube 'My Mix' links change dynamically. To download a fixed playlist, save the mix to your library first.\n\n"
         "⚙️ *Specifications:*\n"
         f"• Max file size: {config.max_file_size_mb} MB\n"
         f"• Playlist limit: {config.max_playlist_tracks} tracks\n"
         "• Live streams and private videos are skipped gracefully."
     )
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
+    keyboard = [
+        [
+            InlineKeyboardButton("🏠 Home", callback_data="cmd_start"),
+            InlineKeyboardButton("⚙️ Settings", callback_data="cmd_settings"),
+        ],
+        [
+            InlineKeyboardButton("✖️ Close", callback_data="cb:dismiss"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(keyboard)
 
 
-@restricted(check_rate_limit=False)
-async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Reports bot health, configuration, and status."""
-    if not update.effective_message:
-        return
-
-    user_id = update.effective_user.id if update.effective_user else 0
+def _build_status_panel(user_id: int) -> Tuple[str, InlineKeyboardMarkup]:
+    """Builds the Status panel (admin diagnostics or user summary) and refresh keyboard."""
     is_admin = user_id in config.admin_users
 
     if is_admin:
@@ -405,21 +452,107 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"⏳ Songs in Queue: {queue_manager.waiting_count}"
         )
 
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
+    keyboard = [
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data="cmd_status"),
+            InlineKeyboardButton("🏠 Home", callback_data="cmd_start"),
+        ],
+        [
+            InlineKeyboardButton("✖️ Close", callback_data="cb:dismiss"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+async def _send_clean_menu(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+) -> Optional[telegram.Message]:
+    """Sends a menu panel while deleting any prior open menu and private typed /command."""
+    msg = update.effective_message
+    if not msg:
+        return None
+
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", None)
+    bot = getattr(context, "bot", None) if context else None
+
+    if isinstance(chat_id, int) and chat_id in ACTIVE_MENU_MESSAGES:
+        prev_msg_id = ACTIVE_MENU_MESSAGES.pop(chat_id, None)
+        if prev_msg_id is not None:
+            await _safe_delete_by_id(bot, chat_id, prev_msg_id)
+
+    sent = await msg.reply_text(text, parse_mode="Markdown", reply_markup=reply_markup)
+    sent_msg_id = getattr(sent, "message_id", None)
+    if isinstance(chat_id, int) and isinstance(sent_msg_id, int):
+        _track_active_menu(chat_id, sent_msg_id)
+
+    # Clean up typed /command messages in private DMs only (never delete group messages or links/queries)
+    if getattr(chat, "type", None) == "private":
+        await safe_delete_message(msg)
+
+    return sent
 
 
 @restricted(check_rate_limit=False)
-async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Lets user customize preferred download mode, audio bitrate, and video resolution."""
-    if not update.effective_message or not update.effective_user:
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Sends a welcome message explaining bot usage."""
+    if not update.effective_message:
         return
 
-    user_id = update.effective_user.id
-    mode, audio_fmt, vid_fmt = await get_user_preferences(user_id)
+    text, reply_markup = _build_start_panel()
+    await _send_clean_menu(update, context, text, reply_markup)
 
-    text = (
+
+@restricted(check_rate_limit=False)
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Provides user instructions, supported formats, limitations, and help."""
+    if not update.effective_message:
+        return
+
+    text, reply_markup = _build_help_panel()
+    await _send_clean_menu(update, context, text, reply_markup)
+
+
+@restricted(check_rate_limit=False)
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Reports bot health, configuration, and status."""
+    if not update.effective_message:
+        return
+
+    user_id = update.effective_user.id if update.effective_user else 0
+    text, reply_markup = _build_status_panel(user_id)
+    await _send_clean_menu(update, context, text, reply_markup)
+
+
+def _render_settings_text(mode: str, audio_fmt: str, vid_fmt: str) -> str:
+    """Formats the /settings message text with a live Active Profile summary."""
+    mode_labels = {
+        "auto": "🤖 Smart Auto",
+        "ask": "⚡ Ask Every Time",
+        "always_audio": "🎵 Always Audio",
+        "always_video": "🎬 Always Video",
+    }
+    audio_labels = {
+        "mp3_192": "🎵 MP3 192k",
+        "mp3_320": "🎧 MP3 320k",
+        "m4a": "⚡ Native M4A",
+    }
+    video_labels = {
+        "mp4_480": "🎬 480p",
+        "mp4_720": "🎬 720p HD",
+        "mp4_1080": "🎬 1080p FHD",
+    }
+    active_summary = (
+        f"{mode_labels.get(mode, mode)} • "
+        f"{audio_labels.get(audio_fmt, audio_fmt)} • "
+        f"{video_labels.get(vid_fmt, vid_fmt)}"
+    )
+    return (
         "⚙️ *TubeTapper Download Settings*\n\n"
-        "Customize your download mode and default quality preferences:\n\n"
+        f"📌 *Active:* `{active_summary}`\n\n"
         "📥 *Download Mode:*\n"
         "• 🤖 *Smart Auto*: Shorts download as HD Video; music/videos download as High-Quality Audio.\n"
         "• ⚡ *Ask Every Time*: Prompts you with 6 format buttons whenever you send a link.\n"
@@ -430,11 +563,23 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         "────────────────────────\n"
         "Tap any button below to update your preferences:"
     )
-    await update.effective_message.reply_text(
-        text,
-        reply_markup=build_settings_keyboard(mode, audio_fmt, vid_fmt),
-        parse_mode="Markdown",
-    )
+
+
+async def _build_settings_panel(user_id: int) -> Tuple[str, InlineKeyboardMarkup]:
+    """Builds the /settings panel text and interactive keyboard for a user."""
+    mode, audio_fmt, vid_fmt = await get_user_preferences(user_id)
+    return _render_settings_text(mode, audio_fmt, vid_fmt), build_settings_keyboard(mode, audio_fmt, vid_fmt)
+
+
+@restricted(check_rate_limit=False)
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Lets user customize preferred download mode, audio bitrate, and video resolution."""
+    if not update.effective_message or not update.effective_user:
+        return
+
+    user_id = update.effective_user.id
+    text, reply_markup = await _build_settings_panel(user_id)
+    await _send_clean_menu(update, context, text, reply_markup)
 
 
 async def execute_search(
@@ -444,8 +589,9 @@ async def execute_search(
     if not update.effective_message:
         return
 
+    safe_query = escape_markdown(query, version=1)
     status_msg = await update.effective_message.reply_text(
-        f"🔍 *Searching YouTube for:* `{query}`...", parse_mode="Markdown"
+        f"🔍 *Searching YouTube for:* `{safe_query}`...", parse_mode="Markdown"
     )
     downloader = AudioDownloader()
     try:
@@ -458,11 +604,11 @@ async def execute_search(
     if not results:
         await update_status_message(
             status_msg,
-            f"🔍 No results found for *{query}*. Try checking the spelling or pasting a direct YouTube URL.",
+            f"🔍 No results found for *{safe_query}*. Try checking the spelling or pasting a direct YouTube URL.",
         )
         return
 
-    text = f"🔍 *Top results for:* `{query}`\nTap a track below to download:"
+    text = f"🔍 *Top results for:* `{safe_query}`\nTap a track below to download:"
     await update_status_message(
         status_msg,
         text,
@@ -488,6 +634,21 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await execute_search(query, update, context)
 
 
+def _resolve_origin_reply_id(update: Update) -> Optional[int]:
+    """Resolves the original user message ID to reply to, avoiding deleted temporary status boxes."""
+    query = getattr(update, "callback_query", None)
+    if query and isinstance(getattr(query, "data", None), str):
+        msg = getattr(query, "message", None)
+        if msg is not None:
+            origin = getattr(msg, "reply_to_message", None)
+            if origin is not None and getattr(origin, "message_id", None) is not None:
+                return origin.message_id
+            if getattr(msg, "audio", None) or getattr(msg, "video", None):
+                return getattr(msg, "message_id", None)
+        return None
+    return update.effective_message.message_id if update.effective_message else None
+
+
 async def handle_single_track(
     url: str,
     update: Update,
@@ -498,7 +659,7 @@ async def handle_single_track(
 ) -> None:
     """Handles downloading and uploading a single YouTube track."""
     chat_id = update.effective_chat.id
-    reply_to = update.effective_message.message_id if update.effective_message else None
+    reply_to = _resolve_origin_reply_id(update)
     user_id = update.effective_user.id if update.effective_user else 0
 
     mode, default_audio_fmt, default_vid_fmt = await get_user_preferences(user_id)
@@ -571,6 +732,16 @@ async def handle_single_track(
     is_video = audio_format.startswith("mp4")
     media_label = "Video" if is_video else "Audio"
     fmt_tag = audio_format.replace("mp4_", "").replace("mp3_", "").upper()
+    switch_kb = (
+        build_delivery_switch_keyboard(
+            video_id=video_id,
+            current_format=audio_format,
+            default_audio=default_audio_fmt,
+            default_video=default_vid_fmt,
+        )
+        if video_id
+        else None
+    )
 
     metrics.increment("downloads_total")
 
@@ -583,28 +754,49 @@ async def handle_single_track(
                 metrics.increment("downloads_cached")
                 await update_status_message(status_msg, f"⚡ *Found in cache! Delivering {media_label} ({fmt_tag})...*")
                 await send_upload_action(context, chat_id, is_video=is_video)
-                send_func = context.bot.send_video if is_video else context.bot.send_audio
-                kwargs = {
-                    "chat_id": chat_id,
-                    "duration": cached.get("duration"),
-                    "reply_to_message_id": reply_to,
-                }
-
-                if is_video:
-                    kwargs["video"] = cached["file_id"]
-                    kwargs["caption"] = f"{cached.get('title')} - {cached.get('artist')}"
-                else:
-                    kwargs["audio"] = cached["file_id"]
-                    kwargs["title"] = cached.get("title")
-                    kwargs["performer"] = cached.get("artist")
-
-                await send_with_retry(send_func, **kwargs)
+                await deliver_cached_media(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    cached=cached,
+                    format_id=audio_format,
+                    reply_to_message_id=reply_to,
+                    reply_markup=switch_kb,
+                )
                 await safe_delete_message(status_msg)
                 return
         except Exception as exc:
             logger.warning(f"Failed to send cached media: {exc}. Proceeding to fresh download.")
 
-    # 2. Cache Stampede Protection (Distributed Lock)
+    # 2. Distributed Worker Queue Dispatch (if WORKER_MODE is enabled)
+    # Worker nodes acquire the distributed stampede lock themselves so bot never releases it prematurely.
+    if config.worker_mode and cache_manager.is_redis_active:
+        redis_pool = context.application.bot_data.get("arq_pool") if context and context.application else None
+        if redis_pool:
+            try:
+                await update_status_message(status_msg, f"⏳ *Queued in worker pool ({media_label} {fmt_tag})...*")
+                await redis_pool.enqueue_job(
+                    "process_download_job",
+                    {
+                        "chat_id": chat_id,
+                        "url": url,
+                        "reply_to_message_id": reply_to,
+                        "audio_format": audio_format,
+                        "bitrate": bitrate,
+                        "status_message_id": status_msg.message_id if status_msg else None,
+                        "default_audio": default_audio_fmt,
+                        "default_video": default_vid_fmt,
+                    },
+                )
+                logger.info(f"Dispatched download for {url} ({audio_format}) to distributed worker queue.")
+                return
+            except Exception as exc:
+                logger.warning(
+                    f"Could not dispatch to worker queue ({exc}). Falling back to in-process worker."
+                )
+        else:
+            logger.debug("Worker mode active but ARQ pool not initialized. Falling back to in-process worker.")
+
+    # 3. Cache Stampede Protection (Distributed Lock for In-Process Path)
     lock_manager = cache_manager.acquire_lock(video_id, format_id=audio_format) if video_id else nullcontext()
     async with lock_manager:
         # Re-check cache after acquiring lock in case another request completed while waiting
@@ -616,59 +808,25 @@ async def handle_single_track(
                     metrics.increment("downloads_cached")
                     await update_status_message(status_msg, f"⚡ *Found in cache! Delivering {media_label} ({fmt_tag})...*")
                     await send_upload_action(context, chat_id, is_video=is_video)
-                    send_func = context.bot.send_video if is_video else context.bot.send_audio
-                    kwargs = {
-                        "chat_id": chat_id,
-                        "duration": cached.get("duration"),
-                        "reply_to_message_id": reply_to,
-                    }
-
-                    if is_video:
-                        kwargs["video"] = cached["file_id"]
-                        kwargs["caption"] = f"{cached.get('title')} - {cached.get('artist')}"
-                    else:
-                        kwargs["audio"] = cached["file_id"]
-                        kwargs["title"] = cached.get("title")
-                        kwargs["performer"] = cached.get("artist")
-
-                    await send_with_retry(send_func, **kwargs)
+                    await deliver_cached_media(
+                        bot=context.bot,
+                        chat_id=chat_id,
+                        cached=cached,
+                        format_id=audio_format,
+                        reply_to_message_id=reply_to,
+                        reply_markup=switch_kb,
+                    )
                     await safe_delete_message(status_msg)
                     return
             except Exception as exc:
                 logger.warning(f"Failed to send cached media post-lock: {exc}. Proceeding to fresh download.")
-
-        # 3. Distributed Worker Queue Dispatch (if WORKER_MODE is enabled)
-        if config.worker_mode and cache_manager.is_redis_active:
-            redis_pool = context.application.bot_data.get("arq_pool") if context and context.application else None
-            if redis_pool:
-                try:
-                    await update_status_message(status_msg, f"⏳ *Queued in worker pool ({media_label} {fmt_tag})...*")
-                    await redis_pool.enqueue_job(
-                        "process_download_job",
-                        {
-                            "chat_id": chat_id,
-                            "url": url,
-                            "reply_to_message_id": reply_to,
-                            "audio_format": audio_format,
-                            "bitrate": bitrate,
-                            "status_message_id": status_msg.message_id if status_msg else None,
-                        },
-                    )
-                    logger.info(f"Dispatched download for {url} ({audio_format}) to distributed worker queue.")
-                    return
-                except Exception as exc:
-                    logger.warning(
-                        f"Could not dispatch to worker queue ({exc}). Falling back to in-process worker."
-                    )
-            else:
-                logger.debug("Worker mode active but ARQ pool not initialized. Falling back to in-process worker.")
 
         # 4. Concurrency-bounded download with queue notification (In-Process Fallback)
         async def notify_queue_position(pos: int) -> None:
             await update_status_message(
                 status_msg,
                 f"⏳ *Server download capacity reached.*\n"
-                f"• You are in queue: `#{pos}`\n"
+                f"• Live queue position: `#{pos}`\n"
                 f"• _Your download will start automatically once a slot opens!_",
             )
 
@@ -714,49 +872,16 @@ async def handle_single_track(
             thumb_path = track_data.get("thumbnail_path")
 
             try:
-                with open(audio_path, "rb") as audio_file:
-                    thumb_file = (
-                        open(thumb_path, "rb")
-                        if thumb_path and Path(thumb_path).exists()
-                        else None
-                    )
-                    try:
-                        send_func = context.bot.send_video if is_video else context.bot.send_audio
-                        kwargs = {
-                            "chat_id": chat_id,
-                            "duration": track_data.get("duration"),
-                            "reply_to_message_id": reply_to,
-                        }
-
-                        if is_video:
-                            kwargs["video"] = audio_file
-                            kwargs["caption"] = f"{track_data.get('title')} - {track_data.get('artist')}"
-                        else:
-                            kwargs["audio"] = audio_file
-                            kwargs["title"] = track_data.get("title")
-                            kwargs["performer"] = track_data.get("artist")
-
-                        if thumb_file:
-                            kwargs["thumbnail"] = thumb_file
-
-                        sent_msg = await send_with_retry(send_func, **kwargs)
-                    finally:
-                        if thumb_file:
-                            thumb_file.close()
-
-                # Save newly uploaded file_id permanently into cache
-                if video_id and sent_msg and (sent_msg.audio or sent_msg.video):
-                    file_id = sent_msg.video.file_id if sent_msg.video else sent_msg.audio.file_id
-                    await cache_manager.set(
-                        video_id=video_id,
-                        file_id=file_id,
-                        title=track_data.get("title"),
-                        artist=track_data.get("artist"),
-                        duration=track_data.get("duration"),
-                        format_id=audio_format,
-                        file_size=track_data.get("filesize", 0),
-                    )
-
+                await upload_and_cache_media(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    track_data=track_data,
+                    format_id=audio_format,
+                    video_id=video_id,
+                    reply_to_message_id=reply_to,
+                    reply_markup=switch_kb,
+                    cache_mgr=cache_manager,
+                )
                 await safe_delete_message(status_msg)
             except Exception as exc:
                 logger.error(f"Failed to upload media to Telegram: {exc}")
@@ -798,6 +923,7 @@ async def handle_playlist(
                 return
 
             title = playlist_info.get("title", "YouTube Playlist")
+            safe_title = escape_markdown(title, version=1)
             total = playlist_info.get("total_tracks", 0)
 
             if total == 0:
@@ -808,11 +934,11 @@ async def handle_playlist(
 
             # Store short hash mapping for playlist URL
             pl_key = hashlib.md5(url.encode()).hexdigest()[:16]
-            PENDING_PLAYLIST_URLS[pl_key] = url
+            await store_pending_playlist_url(pl_key, url)
 
             text = (
                 f"📋 *Playlist detected:*\n"
-                f"*{title}* (`{total}` tracks)\n\n"
+                f"*{safe_title}* (`{total}` tracks)\n\n"
                 f"*How would you like to download this playlist?*"
             )
             await update_status_message(
@@ -850,6 +976,7 @@ async def handle_playlist(
         return
 
     title = playlist_info.get("title", "YouTube Playlist")
+    safe_title = escape_markdown(title, version=1)
     total = playlist_info.get("total_tracks", 0)
 
     if total == 0:
@@ -864,14 +991,14 @@ async def handle_playlist(
     if is_radio:
         notice_text = (
             f"📻 *YouTube Radio Mix detected ({media_mode_str}):*\n"
-            f"*{title}* (capped at `{total}` tracks)\n\n"
+            f"*{safe_title}* (capped at `{total}` tracks)\n\n"
             "ℹ️ _Note: Radio mixes are dynamically generated by YouTube and may differ from your current browser queue. "
             "To download an exact, fixed playlist, save it on YouTube first and share the saved `PL...` link._\n\n"
             "Starting pipelined download..."
         )
     else:
         notice_text = (
-            f"📋 *Playlist detected ({media_mode_str}):*\n*{title}* ({total} tracks)\n\n"
+            f"📋 *Playlist detected ({media_mode_str}):*\n*{safe_title}* ({total} tracks)\n\n"
             "Starting pipelined download..."
         )
 
@@ -914,7 +1041,7 @@ async def handle_playlist(
                 clean_reason = get_short_error_reason(error)
                 await update_status_message(
                     status_msg,
-                    f"📋 *Playlist:* {title}\n"
+                    f"📋 *Playlist:* {safe_title}\n"
                     f"⏳ Progress: {progress_bar} `[{index}/{total_tracks}]`\n"
                     f"⚠️ *Skipped track {index}:* {clean_reason}",
                     reply_markup=cancel_kb,
@@ -929,7 +1056,7 @@ async def handle_playlist(
                     )
                 await update_status_message(
                     status_msg,
-                    f"📋 *Playlist:* {title}\n"
+                    f"📋 *Playlist:* {safe_title}\n"
                     f"⏳ Progress: {progress_bar} `[{index}/{total_tracks}]`\n"
                     f"⚠️ *Track {index} exceeds {config.max_file_size_mb}MB limit (Skipped).* ",
                     reply_markup=cancel_kb,
@@ -939,22 +1066,14 @@ async def handle_playlist(
             # Case A: Instant Cached Track Delivery
             if track_data.get("is_cached") and track_data.get("file_id"):
                 try:
-                    await send_upload_action(context, chat_id)
                     is_video = audio_format.startswith("mp4")
-                    send_func = context.bot.send_video if is_video else context.bot.send_audio
-                    kwargs = {
-                        "chat_id": chat_id,
-                        "duration": track_data.get("duration"),
-                    }
-                    if is_video:
-                        kwargs["video"] = track_data["file_id"]
-                        kwargs["caption"] = f"{track_data.get('title')} - {track_data.get('artist')}"
-                    else:
-                        kwargs["audio"] = track_data["file_id"]
-                        kwargs["title"] = track_data.get("title")
-                        kwargs["performer"] = track_data.get("artist")
-
-                    await send_with_retry(send_func, **kwargs)
+                    await send_upload_action(context, chat_id, is_video=is_video)
+                    await deliver_cached_media(
+                        bot=context.bot,
+                        chat_id=chat_id,
+                        cached=track_data,
+                        format_id=audio_format,
+                    )
                     sent_count += 1
                     if index < total_tracks and not cancel_event.is_set():
                         status_msg = await repost_status_message(
@@ -963,7 +1082,7 @@ async def handle_playlist(
                             current_message=status_msg,
                             text=(
                                 f"📋 *Playlist in Progress:*\n"
-                                f"• Playlist: *{title}*\n"
+                                f"• Playlist: *{safe_title}*\n"
                                 f"• Progress: {progress_bar} `[{index}/{total_tracks}]`\n"
                                 f"• ✅ Delivered: `{sent_count}` tracks (⚡ cached)\n"
                                 f"• ⏳ Next track: `{index + 1}/{total_tracks}`\n\n"
@@ -976,11 +1095,14 @@ async def handle_playlist(
                     logger.warning(f"Error sending cached playlist track ({exc}). Re-downloading...")
 
             # Case B: Downloaded Track Upload
+            safe_track_title = escape_markdown(
+                str(track_data.get("title") or "Audio Track"), version=1
+            )
             await update_status_message(
                 status_msg,
-                f"📋 *Playlist:* {title}\n"
+                f"📋 *Playlist:* {safe_title}\n"
                 f"⏳ Progress: {progress_bar} `[{index}/{total_tracks}]`\n"
-                f"📤 Uploading: *{track_data.get('title')}*...",
+                f"📤 Uploading: *{safe_track_title}*...",
                 reply_markup=cancel_kb,
             )
 
@@ -988,50 +1110,17 @@ async def handle_playlist(
             thumb_path = track_data.get("thumbnail_path")
 
             try:
+                is_video = audio_format.startswith("mp4")
                 await send_upload_action(context, chat_id, is_video=is_video)
-                with open(audio_path, "rb") as audio_file:
-                    thumb_file = (
-                        open(thumb_path, "rb")
-                        if thumb_path and Path(thumb_path).exists()
-                        else None
-                    )
-                    try:
-                        is_video = audio_format.startswith("mp4")
-                        send_func = context.bot.send_video if is_video else context.bot.send_audio
-                        kwargs = {
-                            "chat_id": chat_id,
-                            "duration": track_data.get("duration"),
-                        }
-                        if is_video:
-                            kwargs["video"] = audio_file
-                            kwargs["caption"] = f"{track_data.get('title')} - {track_data.get('artist')}"
-                        else:
-                            kwargs["audio"] = audio_file
-                            kwargs["title"] = track_data.get("title")
-                            kwargs["performer"] = track_data.get("artist")
-
-                        if thumb_file:
-                            kwargs["thumbnail"] = thumb_file
-
-                        sent_msg = await send_with_retry(send_func, **kwargs)
-                        sent_count += 1
-                    finally:
-                        if thumb_file:
-                            thumb_file.close()
-
-                # Cache the newly uploaded track permanently
-                track_id = track_data.get("id")
-                if track_id and sent_msg and (sent_msg.audio or sent_msg.video):
-                    file_id = sent_msg.video.file_id if sent_msg.video else sent_msg.audio.file_id
-                    await cache_manager.set(
-                        video_id=track_id,
-                        file_id=file_id,
-                        title=track_data.get("title"),
-                        artist=track_data.get("artist"),
-                        duration=track_data.get("duration"),
-                        format_id=audio_format,
-                        file_size=track_data.get("filesize", 0),
-                    )
+                await upload_and_cache_media(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    track_data=track_data,
+                    format_id=audio_format,
+                    video_id=track_data.get("id"),
+                    cache_mgr=cache_manager,
+                )
+                sent_count += 1
 
                 # Reposition the live progress dashboard below the newly uploaded audio track
                 if index < total_tracks and not cancel_event.is_set():
@@ -1041,7 +1130,7 @@ async def handle_playlist(
                         current_message=status_msg,
                         text=(
                             f"📋 *Playlist in Progress:*\n"
-                            f"• Playlist: *{title}*\n"
+                            f"• Playlist: *{safe_title}*\n"
                             f"• Progress: {progress_bar} `[{index}/{total_tracks}]`\n"
                             f"• ✅ Delivered: `{sent_count}` tracks\n"
                             f"• ⏳ Next track: `{index + 1}/{total_tracks}`\n\n"
@@ -1063,14 +1152,14 @@ async def handle_playlist(
     if cancel_event.is_set():
         final_summary = (
             f"🛑 *Playlist Download Cancelled by User.*\n\n"
-            f"• Playlist: *{title}*\n"
+            f"• Playlist: *{safe_title}*\n"
             f"• ✅ Delivered: `{sent_count}` tracks\n"
             f"• ⏹️ Stopped after track `{last_processed_index}/{total}`"
         )
     else:
         final_summary = (
             f"🎉 *Playlist Download Complete!*\n\n"
-            f"• Playlist: *{title}*\n"
+            f"• Playlist: *{safe_title}*\n"
             f"• Total: `{total}` tracks\n"
             f"• ✅ Delivered: `{sent_count}` tracks\n"
             f"• ⚠️ Skipped: `{skipped_count}` tracks"
@@ -1100,27 +1189,101 @@ async def safe_query_answer(
         logger.debug(f"Non-critical callback query answer notice: {exc}")
 
 
+def _extract_callback_chat_id(query: Any, update: Update) -> Optional[int]:
+    """Resolves the target chat_id from a callback query message or update fallback."""
+    msg = getattr(query, "message", None)
+    if msg and isinstance(getattr(msg, "chat_id", None), int):
+        return msg.chat_id
+    if update.effective_chat and isinstance(getattr(update.effective_chat, "id", None), int):
+        return update.effective_chat.id
+    return None
+
+
+async def _navigate_to_panel(
+    query: Any,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+    fallback_bot: Any = None,
+    fallback_chat_id: Optional[int] = None,
+) -> Optional[telegram.Message]:
+    """Navigates between bot menus by editing the active message panel in-place."""
+    msg = getattr(query, "message", None)
+    msg_chat_id = getattr(msg, "chat_id", None) if msg else None
+    chat_id = msg_chat_id if isinstance(msg_chat_id, int) else fallback_chat_id
+    bot = fallback_bot
+    if msg and hasattr(msg, "get_bot"):
+        try:
+            bot = msg.get_bot() or fallback_bot
+        except Exception:
+            bot = fallback_bot
+    result_msg = await update_or_reply_status(
+        msg,
+        text,
+        parse_mode="Markdown",
+        reply_markup=reply_markup,
+        chat_id=chat_id,
+        bot=bot,
+    )
+    new_msg_id = getattr(result_msg, "message_id", None)
+    if isinstance(chat_id, int) and isinstance(new_msg_id, int):
+        _track_active_menu(chat_id, new_msg_id)
+    return result_msg
+
+
+async def _refresh_settings_message(
+    query: Any,
+    mode: str,
+    audio_fmt: str,
+    vid_fmt: str,
+) -> None:
+    """Updates settings message text (live active summary) and keyboard, with markup-only fallback."""
+    markup = build_settings_keyboard(mode, audio_fmt, vid_fmt)
+    text = _render_settings_text(mode, audio_fmt, vid_fmt)
+    try:
+        await query.edit_message_text(text=text, parse_mode="Markdown", reply_markup=markup)
+        return
+    except Exception:
+        pass
+    try:
+        await query.edit_message_reply_markup(reply_markup=markup)
+    except Exception:
+        pass
+
+
 @restricted
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Routes callback queries for search results, format settings, and playlist cancellation."""
+    """Routes callback queries for search results, format settings, dismissals, and cancellations."""
     query = update.callback_query
     if not query or not query.data:
         return
 
     data = query.data
 
-    if data.startswith("dl:"):
+    if data == "cb:dismiss":
+        await safe_query_answer(query)
+        if query.message:
+            chat_id = getattr(query.message, "chat_id", None)
+            msg_id = getattr(query.message, "message_id", None)
+            if isinstance(chat_id, int) and ACTIVE_MENU_MESSAGES.get(chat_id) == msg_id:
+                ACTIVE_MENU_MESSAGES.pop(chat_id, None)
+            await safe_delete_message(query.message)
+
+    elif data.startswith("dl:"):
         await safe_query_answer(query)
         video_id = data.split("dl:", 1)[1]
         url = f"https://www.youtube.com/watch?v={video_id}"
-        status_msg = await query.message.reply_text(
-            "🔎 *Analyzing YouTube track...*", parse_mode="Markdown"
+        chat_id = _extract_callback_chat_id(query, update)
+        status_msg = await update_or_reply_status(
+            query.message,
+            "🔎 *Analyzing YouTube track...*",
+            chat_id=chat_id,
+            bot=context.bot,
         )
         downloader = AudioDownloader()
         await handle_single_track(url, update, context, status_msg, downloader)
 
     elif data.startswith("fmt:"):
-        # Format selection for single track: fmt:<format>:<video_id>
+        # Format selection for single track OR 1-tap switch on delivered media: fmt:<format>:<video_id>
         parts = data.split(":", 2)
         if len(parts) == 3:
             chosen_fmt = parts[1]
@@ -1129,9 +1292,24 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             fmt_clean = chosen_fmt.replace("mp4_", "").replace("mp3_", "").upper()
             media_kind = "Video" if chosen_fmt.startswith("mp4") else "Audio"
             await safe_query_answer(query, f"Preparing {media_kind} ({fmt_clean})...")
-            status_msg = await query.message.reply_text(
-                f"🔎 *Preparing {media_kind} ({fmt_clean})...*", parse_mode="Markdown"
+
+            is_delivered_media = bool(
+                getattr(query.message, "audio", None) or getattr(query.message, "video", None)
             )
+            if is_delivered_media:
+                # Preserve delivered audio/video message; spawn temporary status box below it
+                status_msg = await query.message.reply_text(
+                    f"🔎 *Preparing {media_kind} ({fmt_clean})...*", parse_mode="Markdown"
+                )
+            else:
+                # Morph text format picker directly in-place with zero chat jump
+                chat_id = _extract_callback_chat_id(query, update)
+                status_msg = await update_or_reply_status(
+                    query.message,
+                    f"🔎 *Preparing {media_kind} ({fmt_clean})...*",
+                    chat_id=chat_id,
+                    bot=context.bot,
+                )
             downloader = AudioDownloader()
             await handle_single_track(url, update, context, status_msg, downloader, requested_format=chosen_fmt)
 
@@ -1141,18 +1319,27 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if len(parts) == 3:
             chosen_fmt = parts[1]
             pl_key = parts[2]
-            url = PENDING_PLAYLIST_URLS.get(pl_key) or f"https://www.youtube.com/playlist?list={pl_key}"
+            url = await resolve_pending_playlist_url(pl_key)
             fmt_clean = chosen_fmt.replace("mp4_", "").replace("mp3_", "").upper()
             media_kind = "Video" if chosen_fmt.startswith("mp4") else "Audio"
             await safe_query_answer(query, f"Preparing {media_kind} ({fmt_clean}) playlist...")
-            status_msg = await query.message.reply_text(
-                f"🔎 *Preparing {media_kind} ({fmt_clean}) playlist download...*", parse_mode="Markdown"
+            chat_id = _extract_callback_chat_id(query, update)
+            status_msg = await update_or_reply_status(
+                query.message,
+                f"🔎 *Preparing {media_kind} ({fmt_clean}) playlist download...*",
+                chat_id=chat_id,
+                bot=context.bot,
             )
             downloader = AudioDownloader()
             await handle_playlist(url, update, context, status_msg, downloader, requested_format=chosen_fmt)
 
     elif data.startswith("cancel_pl:"):
-        target_chat_id = int(data.split("cancel_pl:", 1)[1])
+        raw_chat_id = data.split("cancel_pl:", 1)[1]
+        try:
+            target_chat_id = int(raw_chat_id)
+        except ValueError:
+            await safe_query_answer(query, "Invalid cancellation request.")
+            return
         event = ACTIVE_PLAYLIST_CANCELLATIONS.get(target_chat_id)
         if event:
             event.set()
@@ -1172,12 +1359,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "always_audio": "🎵 Always Audio",
             "always_video": "🎬 Always Video",
         }
-        try:
-            await query.edit_message_reply_markup(
-                reply_markup=build_settings_keyboard(mode, audio_fmt, vid_fmt)
-            )
-        except Exception:
-            pass
+        await _refresh_settings_message(query, mode, audio_fmt, vid_fmt)
         await safe_query_answer(query, f"Mode updated: {mode_titles.get(chosen_mode, chosen_mode)}!")
 
     elif data.startswith("set_aud:"):
@@ -1185,12 +1367,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         user_id = update.effective_user.id if update.effective_user else 0
         await cache_manager.set_user_setting(user_id, "audio_format", chosen_aud)
         mode, audio_fmt, vid_fmt = await get_user_preferences(user_id)
-        try:
-            await query.edit_message_reply_markup(
-                reply_markup=build_settings_keyboard(mode, audio_fmt, vid_fmt)
-            )
-        except Exception:
-            pass
+        await _refresh_settings_message(query, mode, audio_fmt, vid_fmt)
         await safe_query_answer(query, f"Audio quality updated to {chosen_aud.replace('mp3_', '')} kbps!")
 
     elif data.startswith("set_vid:"):
@@ -1198,12 +1375,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         user_id = update.effective_user.id if update.effective_user else 0
         await cache_manager.set_user_setting(user_id, "video_quality", chosen_vid)
         mode, audio_fmt, vid_fmt = await get_user_preferences(user_id)
-        try:
-            await query.edit_message_reply_markup(
-                reply_markup=build_settings_keyboard(mode, audio_fmt, vid_fmt)
-            )
-        except Exception:
-            pass
+        await _refresh_settings_message(query, mode, audio_fmt, vid_fmt)
         await safe_query_answer(query, f"Video quality updated to {chosen_vid.replace('mp4_', '')}p!")
 
     elif data.startswith("set_fmt:"):
@@ -1214,21 +1386,54 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         else:
             await cache_manager.set_user_setting(user_id, "audio_format", chosen_fmt)
         mode, audio_fmt, vid_fmt = await get_user_preferences(user_id)
-        try:
-            await query.edit_message_reply_markup(
-                reply_markup=build_settings_keyboard(mode, audio_fmt, vid_fmt)
-            )
-        except Exception:
-            pass
+        await _refresh_settings_message(query, mode, audio_fmt, vid_fmt)
         await safe_query_answer(query, "Setting updated!")
+
+    elif data == "cmd_start":
+        await safe_query_answer(query)
+        text, reply_markup = _build_start_panel()
+        await _navigate_to_panel(
+            query,
+            text,
+            reply_markup,
+            fallback_bot=context.bot,
+            fallback_chat_id=_extract_callback_chat_id(query, update),
+        )
 
     elif data == "cmd_settings":
         await safe_query_answer(query)
-        await settings_command(update, context)
+        user_id = update.effective_user.id if update.effective_user else 0
+        text, reply_markup = await _build_settings_panel(user_id)
+        await _navigate_to_panel(
+            query,
+            text,
+            reply_markup,
+            fallback_bot=context.bot,
+            fallback_chat_id=_extract_callback_chat_id(query, update),
+        )
 
     elif data == "cmd_help":
         await safe_query_answer(query)
-        await help_command(update, context)
+        text, reply_markup = _build_help_panel()
+        await _navigate_to_panel(
+            query,
+            text,
+            reply_markup,
+            fallback_bot=context.bot,
+            fallback_chat_id=_extract_callback_chat_id(query, update),
+        )
+
+    elif data == "cmd_status":
+        await safe_query_answer(query, "Status refreshed")
+        user_id = update.effective_user.id if update.effective_user else 0
+        text, reply_markup = _build_status_panel(user_id)
+        await _navigate_to_panel(
+            query,
+            text,
+            reply_markup,
+            fallback_bot=context.bot,
+            fallback_chat_id=_extract_callback_chat_id(query, update),
+        )
 
 
 @restricted
@@ -1349,7 +1554,20 @@ async def on_startup(application: Application) -> None:
 
 
 async def on_shutdown(application: Application) -> None:
-    """Closes cache manager and ARQ pool on shutdown."""
+    """Signals active playlists to stop, drains active downloads briefly, and closes connections."""
+    if ACTIVE_PLAYLIST_CANCELLATIONS:
+        logger.info(
+            f"Signaling {len(ACTIVE_PLAYLIST_CANCELLATIONS)} active playlist(s) to stop for shutdown..."
+        )
+        for event in list(ACTIVE_PLAYLIST_CANCELLATIONS.values()):
+            event.set()
+
+    # Wait briefly (up to 5s) for active downloads/playlists to finish cleaning up
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while (queue_manager.active_count > 0 or ACTIVE_PLAYLIST_CANCELLATIONS) and loop.time() < deadline:
+        await asyncio.sleep(0.1)
+
     await cache_manager.close()
     pool = application.bot_data.get("arq_pool")
     if pool:

@@ -208,3 +208,52 @@ async def test_crop_to_square_jpeg_from_url(tmp_path):
         res = await crop_to_square_jpeg_async("https://example.com/cover.jpg", out_file)
         assert res == str(out_file)
         assert out_file.read_bytes() == b"CROPPED_JPEG"
+
+
+def test_embed_metadata_and_artwork_in_place_with_mutagen(tmp_path):
+    """Verify mutagen embeds ID3v2.3 title, artist, and front cover in-place without calling FFmpeg."""
+    from mutagen.mp3 import MP3
+
+    # Minimal valid MPEG-1 Layer III (128 kbps, 44.1 kHz, 417 bytes/frame) frames
+    valid_frame = b"\xff\xfb\x90\x00" + (b"\x00" * 413)
+    real_mp3 = tmp_path / "valid.mp3"
+    real_mp3.write_bytes(valid_frame * 3)
+
+    cover_jpg = tmp_path / "cover.jpg"
+    cover_bytes = b"\xff\xd8\xff\xe0FAKE_JPEG_DATA\xff\xd9"
+    cover_jpg.write_bytes(cover_bytes)
+
+    with patch("subprocess.run") as mock_ffmpeg:
+        success = embed_metadata_and_artwork_to_mp3(
+            mp3_path=real_mp3,
+            art_path=cover_jpg,
+            title="Bohemian Rhapsody",
+            artist="Queen",
+        )
+
+    assert success is True
+    mock_ffmpeg.assert_not_called()
+
+    tagged = MP3(str(real_mp3))
+    assert str(tagged.tags["TIT2"]) == "Bohemian Rhapsody"
+    assert str(tagged.tags["TPE1"]) == "Queen"
+    apics = tagged.tags.getall("APIC")
+    assert len(apics) == 1
+    assert apics[0].type == 3
+    assert apics[0].mime == "image/jpeg"
+    assert apics[0].data == cover_bytes
+
+
+@pytest.mark.asyncio
+async def test_crop_to_square_jpeg_async_kills_hung_subprocess(tmp_path):
+    """Verify crop_to_square_jpeg_async kills hung ffmpeg subprocess on timeout."""
+    out_file = tmp_path / "hung.jpg"
+    mock_proc = MagicMock()
+    mock_proc.wait = AsyncMock(side_effect=asyncio.TimeoutError())
+    mock_proc.kill = MagicMock()
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        res = await crop_to_square_jpeg_async(str(tmp_path / "local.jpg"), out_file)
+
+    assert res is None
+    mock_proc.kill.assert_called_once()

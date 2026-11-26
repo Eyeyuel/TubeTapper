@@ -107,14 +107,17 @@ async def test_ui_callbacks_exempt_from_rate_limit():
     for _ in range(rate_limiter.max_requests):
         rate_limiter.is_allowed(user_id)
 
-    # Test settings callbacks: set_mode, set_aud, set_vid, cancel_pl, cmd_settings
+    # Test settings & UI navigation callbacks: set_mode, set_aud, set_vid, cancel_pl, cmd_*, cb:dismiss
     test_callbacks = [
         "set_mode:ask",
         "set_aud:mp3_320",
         "set_vid:mp4_1080",
         "cancel_pl:1234",
+        "cmd_start",
+        "cmd_status",
         "cmd_settings",
         "cmd_help",
+        "cb:dismiss",
     ]
 
     for cb_data in test_callbacks:

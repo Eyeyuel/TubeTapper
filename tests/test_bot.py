@@ -305,3 +305,246 @@ async def test_handle_playlist_flow(tmp_path):
     assert mock_downloader.cleanup_files.call_count == 2
     # Verify status message was reposted to trail below uploaded tracks
     assert mock_context.bot.send_message.call_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_pending_playlist_url_lru_bounding():
+    """Verify pending playlist URL store caps size and resolves URLs accurately."""
+    from bot import (
+        MAX_PENDING_PLAYLIST_URLS,
+        PENDING_PLAYLIST_URLS,
+        resolve_pending_playlist_url,
+        store_pending_playlist_url,
+    )
+
+    PENDING_PLAYLIST_URLS.clear()
+    for i in range(MAX_PENDING_PLAYLIST_URLS + 5):
+        await store_pending_playlist_url(f"key_{i}", f"https://www.youtube.com/playlist?list=PL_{i}")
+
+    assert len(PENDING_PLAYLIST_URLS) == MAX_PENDING_PLAYLIST_URLS
+    # Oldest 5 entries should have been evicted
+    assert "key_0" not in PENDING_PLAYLIST_URLS
+    assert await resolve_pending_playlist_url("key_5") == "https://www.youtube.com/playlist?list=PL_5"
+    # Missing key falls back to canonical YouTube URL
+    assert await resolve_pending_playlist_url("PL_unknown") == "https://www.youtube.com/playlist?list=PL_unknown"
+
+
+@pytest.mark.asyncio
+async def test_handle_playlist_cached_video_sends_video_chat_action():
+    """Verify cached playlist video delivery sends UPLOAD_VIDEO chat action."""
+    mock_update = MagicMock()
+    mock_update.effective_chat.id = 54321
+    mock_update.effective_user.id = 54321
+    mock_status = MagicMock()
+    mock_status.edit_text = AsyncMock()
+
+    mock_context = MagicMock()
+    mock_context.bot.send_video = AsyncMock()
+    mock_context.bot.send_chat_action = AsyncMock()
+    mock_context.bot.send_message = AsyncMock()
+
+    mock_downloader = MagicMock()
+    mock_downloader.get_playlist_info.return_value = {
+        "title": "Video Playlist",
+        "total_tracks": 1,
+    }
+
+    async def mock_stream(url, *args, **kwargs):
+        yield (
+            1,
+            1,
+            {
+                "id": "vid1",
+                "is_cached": True,
+                "file_id": "CACHED_VID_1",
+                "title": "Clip 1",
+                "artist": "Creator 1",
+                "duration": 30,
+            },
+            None,
+        )
+
+    mock_downloader.stream_playlist_tracks = mock_stream
+
+    await handle_playlist(
+        "https://www.youtube.com/playlist?list=PL_vid",
+        mock_update,
+        mock_context,
+        mock_status,
+        mock_downloader,
+        requested_format="mp4_720",
+    )
+
+    mock_context.bot.send_chat_action.assert_called_with(chat_id=54321, action="upload_video")
+    mock_context.bot.send_video.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_mode_dispatch_skips_bot_side_lock(monkeypatch):
+    """Verify bot.py enqueues ARQ job directly without prematurely holding/releasing stampede lock."""
+    from config import AppConfig
+
+    test_cfg = AppConfig(bot_token="test", worker_mode=True)
+    monkeypatch.setattr("bot.config", test_cfg)
+
+    mock_update = MagicMock()
+    mock_update.effective_chat.id = 111
+    mock_update.effective_user.id = 111
+    mock_update.effective_message.message_id = 22
+    mock_status = MagicMock()
+    mock_status.message_id = 33
+    mock_status.edit_text = AsyncMock()
+
+    mock_pool = MagicMock()
+    mock_pool.enqueue_job = AsyncMock()
+    mock_context = MagicMock()
+    mock_context.application.bot_data = {"arq_pool": mock_pool}
+
+    mock_downloader = MagicMock()
+    mock_downloader.extract_video_id.return_value = "vid_worker_q"
+
+    with patch("bot.cache_manager.get", new_callable=AsyncMock, return_value=None), \
+         patch("bot.cache_manager._is_redis_active", True), \
+         patch("bot.cache_manager.acquire_lock") as mock_lock:
+        await handle_single_track(
+            "https://youtu.be/vid_worker_q",
+            mock_update,
+            mock_context,
+            mock_status,
+            mock_downloader,
+        )
+
+    mock_lock.assert_not_called()
+    mock_pool.enqueue_job.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_on_shutdown_cancels_active_playlists_and_closes_pools():
+    """Verify on_shutdown signals active playlist cancellation events and closes cache/ARQ."""
+    import asyncio
+    from bot import ACTIVE_PLAYLIST_CANCELLATIONS, on_shutdown
+
+    cancel_ev = asyncio.Event()
+    ACTIVE_PLAYLIST_CANCELLATIONS[98765] = cancel_ev
+
+    mock_pool = MagicMock()
+    mock_pool.close = AsyncMock()
+    mock_app = MagicMock()
+    mock_app.bot_data = {"arq_pool": mock_pool}
+
+    # Clear entry shortly after cancel_ev is set to simulate playlist loop exiting
+    async def clear_soon():
+        while not cancel_ev.is_set():
+            await asyncio.sleep(0.01)
+        ACTIVE_PLAYLIST_CANCELLATIONS.pop(98765, None)
+
+    cleaner_task = asyncio.create_task(clear_soon())
+    try:
+        with patch("bot.cache_manager.close", new_callable=AsyncMock) as mock_cache_close:
+            await on_shutdown(mock_app)
+            assert cancel_ev.is_set()
+            mock_cache_close.assert_called_once()
+            mock_pool.close.assert_called_once()
+    finally:
+        ACTIVE_PLAYLIST_CANCELLATIONS.pop(98765, None)
+        if not cleaner_task.done():
+            cleaner_task.cancel()
+
+
+def test_resolve_origin_reply_id_preserves_user_request_context():
+    """Verify _resolve_origin_reply_id points delivered media at user's original link/query."""
+    from bot import _resolve_origin_reply_id
+
+    # 1. Direct message -> replies to user's message
+    direct_update = MagicMock()
+    direct_update.callback_query = None
+    direct_update.effective_message.message_id = 100
+    assert _resolve_origin_reply_id(direct_update) == 100
+
+    # 2. Callback from search/format picker replying to user's query (id=50) -> replies to 50
+    cb_picker = MagicMock()
+    cb_picker.callback_query.data = "dl:vid1"
+    cb_picker.callback_query.message.reply_to_message.message_id = 50
+    assert _resolve_origin_reply_id(cb_picker) == 50
+
+    # 3. Callback from delivered media without reply_to_message -> replies to delivered media (id=77)
+    cb_media = MagicMock()
+    cb_media.callback_query.data = "fmt:mp4_720:vid1"
+    cb_media.callback_query.message.reply_to_message = None
+    cb_media.callback_query.message.audio = MagicMock()
+    cb_media.callback_query.message.video = None
+    cb_media.callback_query.message.message_id = 77
+    assert _resolve_origin_reply_id(cb_media) == 77
+
+    # 4. Callback from standalone bot prompt (e.g. after /search cmd deleted) -> None (not deleted prompt)
+    cb_orphan = MagicMock()
+    cb_orphan.callback_query.data = "dl:vid1"
+    cb_orphan.callback_query.message.reply_to_message = None
+    cb_orphan.callback_query.message.audio = None
+    cb_orphan.callback_query.message.video = None
+    cb_orphan.callback_query.message.message_id = 88
+    assert _resolve_origin_reply_id(cb_orphan) is None
+
+
+@pytest.mark.asyncio
+async def test_single_active_menu_and_private_command_cleanup():
+    """Verify _send_clean_menu deletes stale menus and private typed commands, while sparing groups."""
+    from bot import ACTIVE_MENU_MESSAGES, handle_callback_query, settings_command
+
+    ACTIVE_MENU_MESSAGES.clear()
+    chat_id = 551122
+
+    # 1. Private DM: /start deletes typed /start command and tracks menu message id=10
+    mock_context = MagicMock()
+    mock_context.bot.delete_message = AsyncMock()
+
+    dm_update_1 = MagicMock()
+    dm_update_1.effective_chat.id = chat_id
+    dm_update_1.effective_chat.type = "private"
+    dm_update_1.effective_user.id = 551122
+    dm_update_1.effective_message.delete = AsyncMock()
+    dm_update_1.effective_message.reply_text = AsyncMock(return_value=MagicMock(message_id=10))
+
+    await start_command(dm_update_1, mock_context)
+    dm_update_1.effective_message.delete.assert_called_once()
+    assert ACTIVE_MENU_MESSAGES[chat_id] == 10
+
+    # 2. Private DM: /settings deletes previous menu (id=10), deletes typed /settings, tracks id=20
+    dm_update_2 = MagicMock()
+    dm_update_2.effective_chat.id = chat_id
+    dm_update_2.effective_chat.type = "private"
+    dm_update_2.effective_user.id = 551122
+    dm_update_2.effective_message.delete = AsyncMock()
+    dm_update_2.effective_message.reply_text = AsyncMock(return_value=MagicMock(message_id=20))
+
+    await settings_command(dm_update_2, mock_context)
+    mock_context.bot.delete_message.assert_called_once_with(chat_id=chat_id, message_id=10)
+    dm_update_2.effective_message.delete.assert_called_once()
+    assert ACTIVE_MENU_MESSAGES[chat_id] == 20
+
+    # 3. Dismiss clears chat_id from ACTIVE_MENU_MESSAGES
+    q_dismiss = MagicMock()
+    q_dismiss.data = "cb:dismiss"
+    q_dismiss.answer = AsyncMock()
+    q_dismiss.message.chat_id = chat_id
+    q_dismiss.message.message_id = 20
+    q_dismiss.message.delete = AsyncMock()
+    cb_update = MagicMock()
+    cb_update.effective_user.id = 551122
+    cb_update.callback_query = q_dismiss
+    await handle_callback_query(cb_update, mock_context)
+    assert chat_id not in ACTIVE_MENU_MESSAGES
+
+    # 4. Group chat: typed /help command is NOT deleted
+    group_chat_id = -100999
+    grp_update = MagicMock()
+    grp_update.effective_chat.id = group_chat_id
+    grp_update.effective_chat.type = "group"
+    grp_update.effective_user.id = 551122
+    grp_update.effective_message.delete = AsyncMock()
+    grp_update.effective_message.reply_text = AsyncMock(return_value=MagicMock(message_id=30))
+
+    await help_command(grp_update, mock_context)
+    grp_update.effective_message.delete.assert_not_called()
+    assert ACTIVE_MENU_MESSAGES[group_chat_id] == 30
+    ACTIVE_MENU_MESSAGES.clear()

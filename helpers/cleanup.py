@@ -1,5 +1,6 @@
 """Orphaned download cleanup utility for disk space protection."""
 
+import os
 import time
 from pathlib import Path
 from typing import Optional, Union
@@ -9,12 +10,14 @@ from helpers.logger import setup_logger
 
 logger = setup_logger("cleanup")
 
+PROTECTED_FILENAMES = frozenset({"cache.db", "cache.db-wal", "cache.db-shm", ".gitignore"})
+
 
 def cleanup_orphaned_downloads(
     download_dir: Optional[Union[str, Path]] = None,
     max_age_seconds: int = 1800,
 ) -> int:
-    """Scans the downloads directory and removes files older than max_age_seconds.
+    """Scans the downloads directory and worker subdirectories, removing stale files and empty worker dirs.
 
     Args:
         download_dir: Target directory path (defaults to config.download_dir).
@@ -30,12 +33,12 @@ def cleanup_orphaned_downloads(
     now = time.time()
     removed_count = 0
 
-    for file_path in target_dir.iterdir():
-        if not file_path.is_file():
+    # Recursively inspect files across root and worker_<pid> subdirectories
+    for file_path in target_dir.rglob("*"):
+        if file_path.is_symlink() or not file_path.is_file():
             continue
 
-        # Protect SQLite cache files from cleanup
-        if file_path.name in ("cache.db", "cache.db-wal", "cache.db-shm", ".gitignore"):
+        if file_path.name in PROTECTED_FILENAMES:
             continue
 
         try:
@@ -47,5 +50,19 @@ def cleanup_orphaned_downloads(
                 logger.info(f"Removed orphaned file ({age:.0f}s old): {file_path.name}")
         except Exception as exc:
             logger.warning(f"Could not inspect or delete {file_path.name}: {exc}")
+
+    # Prune empty stale worker_* subdirectories while preserving current process directory
+    current_worker_dir = f"worker_{os.getpid()}"
+    for subdir in target_dir.iterdir():
+        if not subdir.is_dir() or not subdir.name.startswith("worker_"):
+            continue
+        if subdir.name == current_worker_dir:
+            continue
+        try:
+            if not any(subdir.iterdir()):
+                subdir.rmdir()
+                logger.debug(f"Removed empty worker directory: {subdir.name}")
+        except Exception as exc:
+            logger.debug(f"Could not remove worker directory {subdir.name}: {exc}")
 
     return removed_count

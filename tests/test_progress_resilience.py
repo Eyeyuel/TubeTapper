@@ -212,3 +212,85 @@ async def test_handle_single_track_ask_mode_uses_cache_when_available():
     assert "Instant Cached Short Title" in args[0]
     assert "0:55" in args[0]
     assert "reply_markup" in kwargs
+
+
+@pytest.mark.asyncio
+async def test_handle_single_track_attaches_delivery_switch_keyboard():
+    """Verify single track cache hit attaches 1-tap quick-switch reply_markup."""
+    mock_update = MagicMock()
+    mock_update.effective_chat.id = 12345
+    mock_update.effective_user.id = 99999
+    mock_update.effective_message.message_id = 77
+    mock_status = MagicMock()
+    mock_status.edit_text = AsyncMock()
+    mock_status.delete = AsyncMock()
+
+    mock_context = MagicMock()
+    mock_context.bot.send_audio = AsyncMock()
+    mock_context.bot.send_chat_action = AsyncMock()
+
+    mock_downloader = MagicMock()
+    mock_downloader.extract_video_id.return_value = "vid_switch_1"
+
+    cached_entry = {
+        "file_id": "FILE_SWITCH_1",
+        "title": "Switch Song",
+        "artist": "Switch Artist",
+        "duration": 140,
+    }
+
+    with patch("bot.get_user_preferences", new_callable=AsyncMock, return_value=("always_audio", "mp3_320", "mp4_720")), \
+         patch("bot.cache_manager.get", new_callable=AsyncMock, return_value=cached_entry):
+        await handle_single_track(
+            "https://youtu.be/vid_switch_1",
+            mock_update,
+            mock_context,
+            mock_status,
+            mock_downloader,
+        )
+
+    mock_context.bot.send_audio.assert_called_once()
+    _, kwargs = mock_context.bot.send_audio.call_args
+    rm = kwargs.get("reply_markup")
+    assert rm is not None
+    assert rm.inline_keyboard[0][0].callback_data == "fmt:mp4_720:vid_switch_1"
+
+
+@pytest.mark.asyncio
+async def test_handle_playlist_escapes_markdown_special_characters():
+    """Verify playlist handler escapes underscores and asterisks in playlist names."""
+    from bot import handle_playlist
+
+    mock_update = MagicMock()
+    mock_update.effective_chat.id = 555666
+    mock_update.effective_user.id = 555666
+    mock_status = MagicMock()
+    mock_status.edit_text = AsyncMock()
+
+    mock_context = MagicMock()
+    mock_context.bot.send_message = AsyncMock()
+
+    mock_downloader = MagicMock()
+    mock_downloader.get_playlist_info.return_value = {
+        "title": "Best_Hits *2026* Mix",
+        "total_tracks": 1,
+        "is_radio_mix": False,
+    }
+
+    async def empty_stream(*args, **kwargs):
+        if False:
+            yield (1, 1, None, None)
+
+    mock_downloader.stream_playlist_tracks = empty_stream
+
+    await handle_playlist(
+        "https://www.youtube.com/playlist?list=PL_esc",
+        mock_update,
+        mock_context,
+        mock_status,
+        mock_downloader,
+        requested_format="mp3_320",
+    )
+
+    notice_texts = [call.args[0] for call in mock_status.edit_text.call_args_list if call.args]
+    assert any("Best\\_Hits \\*2026\\* Mix" in t for t in notice_texts)

@@ -56,8 +56,8 @@ class MetricsHandler(BaseHTTPRequestHandler):
             for k, v in data['gauges'].items():
                 lines.append(f"# TYPE tubetapper_{k} gauge\ntubetapper_{k} {v}")
             
-            response = "\\n".join(lines) + "\\n"
-            self.wfile.write(response.encode('utf-8'))
+            response = ("\n".join(lines) + "\n") if lines else ""
+            self.wfile.write(response.encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()

@@ -42,6 +42,41 @@ def test_orphaned_file_cleanup(tmp_path):
     assert recent_file.exists()
 
 
+def test_orphaned_worker_subdir_cleanup_and_cache_protection(tmp_path):
+    """Test recursive cleanup inside worker_* subdirs while protecting cache.db and recent files."""
+    test_dir = tmp_path / "cleanup_nested"
+    stale_worker_dir = test_dir / "worker_99999"
+    active_worker_dir = test_dir / f"worker_{os.getpid()}"
+    stale_worker_dir.mkdir(parents=True, exist_ok=True)
+    active_worker_dir.mkdir(parents=True, exist_ok=True)
+
+    stale_nested_file = stale_worker_dir / "stale.mp3"
+    recent_nested_file = active_worker_dir / "recent.mp4"
+    cache_db = test_dir / "cache.db"
+    cache_wal = test_dir / "cache.db-wal"
+
+    stale_nested_file.write_bytes(b"STALE")
+    recent_nested_file.write_bytes(b"FRESH")
+    cache_db.write_bytes(b"SQLITE")
+    cache_wal.write_bytes(b"WAL")
+
+    now = time.time()
+    os.utime(str(stale_nested_file), (now - 3600, now - 3600))
+    os.utime(str(cache_db), (now - 7200, now - 7200))
+    os.utime(str(cache_wal), (now - 7200, now - 7200))
+    os.utime(str(recent_nested_file), (now - 10, now - 10))
+
+    removed_count = cleanup_orphaned_downloads(download_dir=test_dir, max_age_seconds=1800)
+
+    assert removed_count == 1
+    assert not stale_nested_file.exists()
+    assert not stale_worker_dir.exists()  # Empty stale worker dir pruned
+    assert active_worker_dir.exists()
+    assert recent_nested_file.exists()
+    assert cache_db.exists()
+    assert cache_wal.exists()
+
+
 @pytest.mark.asyncio
 async def test_access_control_whitelist_rejected(monkeypatch):
     """Test that unauthorized user ID receives Access Denied notice."""

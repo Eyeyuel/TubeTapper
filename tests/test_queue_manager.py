@@ -66,3 +66,63 @@ async def test_queue_manager_position_notification():
     assert 1 in notified_positions
 
     await asyncio.gather(t_block, t_queued)
+
+
+@pytest.mark.asyncio
+async def test_queue_manager_live_position_updates_and_throttling():
+    """Verify queued users receive live position updates when unthrottled and respect throttle interval."""
+    qm = DownloadQueueManager(max_concurrent=1, min_update_interval=0.0)
+    second_waiter_positions = []
+
+    async def on_second(pos: int):
+        second_waiter_positions.append(pos)
+
+    async def hold_slot(delay: float):
+        async with qm.acquire_slot():
+            await asyncio.sleep(delay)
+
+    async def first_waiter():
+        async with qm.acquire_slot():
+            await asyncio.sleep(0.05)
+
+    async def second_waiter():
+        async with qm.acquire_slot(notify_callback=on_second):
+            pass
+
+    t0 = asyncio.create_task(hold_slot(0.08))
+    await asyncio.sleep(0.01)
+    t1 = asyncio.create_task(first_waiter())
+    await asyncio.sleep(0.01)
+    t2 = asyncio.create_task(second_waiter())
+    await asyncio.sleep(0.01)
+
+    await asyncio.gather(t0, t1, t2)
+    # Waiter 2 started at #2 and should have received live update to #1 when t1 entered
+    assert second_waiter_positions == [2, 1]
+
+    # Now test throttling suppresses rapid updates when min_update_interval is large
+    qm2 = DownloadQueueManager(max_concurrent=1, min_update_interval=60.0)
+    throttled_positions = []
+
+    async def on_throttled(pos: int):
+        throttled_positions.append(pos)
+
+    async def hold2():
+        async with qm2.acquire_slot():
+            await asyncio.sleep(0.06)
+
+    async def w1():
+        async with qm2.acquire_slot():
+            await asyncio.sleep(0.04)
+
+    async def w2():
+        async with qm2.acquire_slot(notify_callback=on_throttled):
+            pass
+
+    a0 = asyncio.create_task(hold2())
+    await asyncio.sleep(0.01)
+    a1 = asyncio.create_task(w1())
+    await asyncio.sleep(0.01)
+    a2 = asyncio.create_task(w2())
+    await asyncio.gather(a0, a1, a2)
+    assert throttled_positions == [2]

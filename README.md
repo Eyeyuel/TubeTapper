@@ -7,7 +7,7 @@
 [![Telegram Bot API](https://img.shields.io/badge/Telegram_Bot_API-v21+-0088cc.svg)](https://core.telegram.org/bots/api)
 [![Redis](https://img.shields.io/badge/cache-Redis_7-red.svg)](https://redis.io/)
 [![Docker](https://img.shields.io/badge/Docker-compose_ready-2496ed.svg)](https://www.docker.com/)
-[![Tests Passing](https://img.shields.io/badge/tests-112_passed-success.svg)](./tests)
+[![Tests Passing](https://img.shields.io/badge/tests-137_passed-success.svg)](./tests)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -182,19 +182,20 @@ TubeTapper/
 ├── worker.py               # Distributed background worker for task queues
 ├── config.py               # Application configuration and settings loader
 ├── helpers/
-│   ├── artwork.py          # Apple Music / Deezer artwork search & square cropping
-│   ├── cache.py            # Dual-layer Redis + SQLite permanent file_id cache
+│   ├── artwork.py          # iTunes / Deezer artwork search, 1:1 cropping & in-place ID3 tagging
+│   ├── cache.py            # Dual-layer Redis + SQLite permanent file_id cache & stampede locks
+│   ├── delivery.py         # Shared Telegram media delivery, retry & caching helper
 │   ├── title_cleaner.py    # Strips YouTube junk tags & parses Artist - Title
-│   ├── queue_manager.py    # Download concurrency limiter & queue notifier
+│   ├── queue_manager.py    # Download concurrency limiter & live throttled queue position updates
 │   ├── telegram_retry.py   # Automatic retries with backoff for Telegram rate limits
 │   ├── proxy_manager.py    # Rotating proxy pool with automatic cooldowns
 │   ├── rate_limiter.py     # Per-user sliding-window rate limiter
-│   ├── cleanup.py          # Auto-cleans temporary files and checks 50MB limit
-│   ├── metrics.py          # Prometheus metrics collection
-│   └── logger.py           # Clean colored console logger
+│   ├── cleanup.py          # Recursive orphaned file pruner across worker directories
+│   ├── metrics.py          # Prometheus metrics collection & /metrics HTTP server
+│   └── logger.py           # Colored console & JSON structured logger
 ├── scripts/
 │   └── prewarm_cache.py    # Script to discover and pre-cache trending hits
-├── tests/                  # 112 automated unit and integration tests
+├── tests/                  # 137 automated unit and integration tests
 ├── deploy/
 │   └── youtube-bot.service # Ready-to-use Linux systemd service template
 ├── docker-compose.yml      # Docker Compose setup (Bot, Worker, Redis, Nginx)
@@ -206,7 +207,7 @@ TubeTapper/
 
 ## 🧪 Automated Tests
 
-The project includes **112 unit and integration tests** testing all download flows, cache operations, format selectors, error recovery, and safeguards:
+The project includes **137 unit and integration tests** testing all download flows, cache operations, format selectors, error recovery, and safeguards:
 
 ```bash
 source .venv/bin/activate
