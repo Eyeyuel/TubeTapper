@@ -1,88 +1,109 @@
 # TubeTapper 🎵🎬🤖
 
 > **Fast, high-concurrency media & music downloader bot for Telegram.**  
-> Paste links from YouTube, TikTok, Instagram, Facebook, X/Twitter, Reddit, or SoundCloud (or type a song name to search) to get MP3 audio with cover art, HD MP4 videos, or photo carousels.
+> Send a link from YouTube, TikTok, Instagram, Facebook, X/Twitter, Reddit, SoundCloud, or other supported platforms — or simply type a song name — to get MP3/M4A audio with cover art, HD MP4 videos, or photo carousels.
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![Telegram Bot API](https://img.shields.io/badge/Telegram_Bot_API-v21+-0088cc.svg)](https://core.telegram.org/bots/api)
 [![Redis](https://img.shields.io/badge/cache-Redis_7-red.svg)](https://redis.io/)
 [![Docker](https://img.shields.io/badge/Docker-compose_ready-2496ed.svg)](https://www.docker.com/)
-[![Tests Passing](https://img.shields.io/badge/tests-158_passed-success.svg)](./tests)
+[![Tests Passing](https://img.shields.io/badge/tests-171_passed-success.svg)](./tests)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
 
 ## ⚡ What is TubeTapper?
 
-TubeTapper is a high-throughput Telegram bot built to make downloading music, videos, reels, and carousels effortless:
+TubeTapper is a Telegram bot designed to make downloading music, videos, reels, and photo albums effortless — while staying fast and stable even under heavy traffic:
 
-* **Multi-Platform Videos, Reels & Carousels**: Supports **YouTube, TikTok, Instagram, Facebook, X/Twitter, Reddit, Threads, Twitch, Vimeo, Pinterest, SoundCloud**, and more (`yt-dlp` + `curl_cffi` + `gallery-dl` fallback).
-* **Audio & Video in One Place**: Get crystal-clear MP3 audio (with clean title, artist, and high-res square album art) or MP4 video (from data-saver 480p up to 1080p Full HD).
-* **Instant Delivery from Cache**: If media was downloaded before, the bot delivers it in **under a second** using Telegram's built-in file storage. No re-downloading, no server strain, zero wait time.
-* **Stream Playlists as You Go**: When downloading a playlist, the bot sends each track one by one as soon as it's ready. You can start listening to the first song immediately without waiting for the whole playlist to finish.
-* **Search Without Leaving Telegram**: Don't have a link? Just type the name of the song in chat. The bot searches YouTube and gives you a 1-tap download menu.
-* **Protected Against Blocks & Spikes**: Built with `AIORateLimiter`, zero-SQLite Redis hot paths, atomic Lua stampede locks with Pub/Sub wakeup, `curl_cffi` TLS impersonation, Node.js challenge solving, and rotating cookie & proxy pools.
+* **Multi-Platform Support**: Works with **YouTube, Instagram, TikTok, Facebook, X/Twitter, Reddit, Threads, Twitch, Vimeo, SoundCloud, Bandcamp, Pinterest, Snapchat, Dailymotion**, and **Bilibili** (`yt-dlp` + `curl_cffi` TLS impersonation + `gallery-dl` + custom social fallbacks).
+* **Smart Defaults From Your First Message**: New users don't have to configure anything. Short clips, reels, and social videos start downloading right away in HD, music links save directly as studio audio, and regular YouTube links give you a clean 2-button **Audio vs. Video** choice.
+* **Photos & Large Carousels**: Downloads single photos and mixed photo/video albums (up to **20 slides**, delivered neatly in Telegram groups of 10).
+* **Mobile Share Link Expansion**: Automatically follows share redirects such as `instagram.com/share/`, `tiktok.com/t/`, `vm.tiktok.com`, `facebook.com/share/`, `fb.watch`, `reddit.com/r/.../s/`, `redd.it`, `t.co`, and `pin.it`.
+* **Instant Cached Re-Delivery**: Previously downloaded files are re-sent in **under a second** via Telegram's cached `file_id`, saving server bandwidth and CPU.
+* **Live Playlist Streaming & In-Chat Search**: Stream YouTube, SoundCloud (`/sets/`), and Bandcamp (`/album/`) playlists track by track as they finish, or type any song title directly in chat to search.
+
+---
+
+## 🌐 Supported Platforms & Media Types
+
+| Platform | Video | Audio (MP3 / M4A) | Photos & Carousels | Playlists & Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **YouTube & YT Music** | 480p / 720p / 1080p | ✅ + Cover Art | — | `/playlist`, Radio Mixes, Shorts, & Search |
+| **Instagram** | Original HD (`mp4_hd`) | ✅ + Cover Frame | ✅ Up to 20 slides | `/reel/`, `/p/`, & `/share/` links *(public posts; private accounts need cookies)* |
+| **TikTok** | Original HD (`mp4_hd`) | ✅ + Cover Frame | ✅ `/photo/` slideshows | Standard clips, `vm.tiktok.com`, & `/t/` share links |
+| **Facebook** | 480p / 720p / 1080p | ✅ | ✅ Public posts & groups | Reels, Watch, Posts, `/share/` *(24h `/stories/` & private/friends-only posts are politely declined)* |
+| **X / Twitter** | 480p / 720p / 1080p | ✅ | ✅ Photo & multi-photo tweets | Supports `x.com`, `twitter.com`, & `t.co` links |
+| **Reddit** | 480p / 720p / 1080p | ✅ | ✅ Images & `/gallery/` | Includes `/s/` share expansion & `old.reddit.com` fallback *(blocked server IPs need proxy/cookies)* |
+| **SoundCloud & Bandcamp** | — | ✅ Music-first Studio Audio | — | Supports `/sets/` (SoundCloud) & `/album/` (Bandcamp) playlists |
+| **Threads & Pinterest** | Original HD (`mp4_hd`) | ✅ | ✅ Image posts | Mobile share links (`pin.it`) supported |
+| **Twitch, Vimeo, Snapchat, Dailymotion, Bilibili** | ✅ (VODs & Clips) | ✅ | — | Live streams are skipped cleanly with a friendly notice |
 
 ---
 
 ## ✨ Features
 
 ### 🎧 High-Quality Audio & Album Art
-* **Universal MP3 (192k or 320k HQ)**: Converts audio to high-bitrate MP3 with ID3 tags so your music player shows the correct song title and artist.
-* **Native M4A**: Extracts the raw audio stream in 0.05 seconds with zero conversion and 100% original quality.
-* **Automatic Cover Art**: Searches Apple Music (iTunes) and Deezer for official high-resolution square album art (600x600). If not found, it neatly crops the YouTube thumbnail into a centered 1:1 square.
-* **Clean Titles**: Automatically removes clutter from titles like `[Official Music Video]`, `(Lyrics)`, or `[4K HD]` to keep your music library neat.
+* **MP3 (192k or 320k HQ) & Native M4A**: Choose universal MP3 with embedded ID3 tags or zero-loss native M4A (`mutagen.mp4` tagging & artwork).
+* **Smart Cover Art**: Automatically searches Apple Music (iTunes) and Deezer for official square album covers on music tracks and music platforms — while cleanly cropping the post thumbnail for non-music social clips so viral videos never receive mismatched album covers.
+* **Clean Titles**: Automatically removes clutter like `[Official Music Video]`, `(Lyrics)`, or `[4K HD]`.
 
-### 🎬 Video & YouTube Shorts
-* **Vertical Shorts & Widescreen**: Intelligently handles both regular 16:9 widescreen videos and 9:16 vertical Shorts without black bars or distorted aspect ratios.
-* **Multiple Resolutions**: Choose between **480p Fast** (smaller file), **720p HD** (default), or **1080p FHD** (highest quality).
+### 🎬 Video, Reels & Carousels
+* **Platform-Aware Video Quality**:
+  * Platforms that only provide one stream (`Instagram`, `TikTok`, `Threads`, `Pinterest`, `Snapchat`) deliver **`Original HD`** immediately without confusing resolution prompts.
+  * Multi-resolution platforms (`YouTube`, `Facebook`, `X/Twitter`, `Reddit`, `Twitch`, `Vimeo`) support **480p Fast**, **720p HD** (default), and **1080p FHD**, remuxed via `FFmpegVideoRemuxer` into streamable MP4 (`supports_streaming=True`) for both 16:9 widescreen and 9:16 vertical videos.
+* **Automatic Duration Recovery**: When social extractors omit metadata duration, `ffprobe` reads the exact runtime from the media stream/file so Telegram displays accurate durations.
+* **Resilient Mixed Carousels**: Combines `gallery-dl`, `yt-dlp` graph extraction (`ignore_no_formats_error`), and WebP/PNG→JPEG conversion so mixed photo + video posts up to 20 items upload cleanly.
 
-### 🤖 Smart & User-Friendly Bot Controls
-* **4 Download Modes (`/settings`)**:
-  * 🤖 **Smart Auto**: Automatically downloads Shorts as video and standard videos/music as audio.
-  * ⚡ **Ask Every Time**: Shows an interactive 6-button menu to choose your format and quality every time you send a link.
-  * 🎵 **Always Audio**: Always extracts audio.
-  * 🎬 **Always Video**: Always downloads video.
-* **1-Tap Quick Switch**: Every delivered file includes an action button. If you downloaded audio, tap `🎬 Get Video (720p HD)` to quickly get the video version (or vice versa).
-* **Playlist Controls**: Shows a real-time progress bar (`[████████░░] [4/10]`) and a `❌ Cancel` button if you change your mind mid-download.
+### 🤖 Easy Modes & Controls (`/settings`)
+* **4 Download Modes**:
+  * 🤖 **Smart Auto** *(Default)*: Immediately downloads HD video for Reels, Shorts, and social links; immediately downloads audio for YouTube Music, SoundCloud, Bandcamp, playlists, and search selections; prompts with a simple 2-button **Audio vs. Video** choice (using your saved defaults) on regular YouTube watch videos.
+  * ⚡ **Ask Every Time**: Shows all available bitrate and video resolution buttons before downloading (photo posts and carousels still deliver right away).
+  * 🎵 **Always Audio**: Directly extracts audio for every video/music link.
+  * 🎬 **Always Video**: Directly downloads video for every link.
+* **1-Tap Quick Switch**: Delivered videos include an **`🎧 Extract MP3`** button underneath, and delivered audio includes a **`🎬 Get Video`** button underneath.
+* **In-Place Clean Menus & Live Playlist Controls**: `/start`, `/settings`, `/help`, and `/status` navigate cleanly inside one active menu, and playlists show live progress bars (`[████████░░] [4/10]`) with a `❌ Cancel` button.
 
 ---
 
 ## 🏛️ How It Works (Architecture)
 
 ```
-                            User in Telegram
-                                   │  (Sends YouTube link or song name)
-                                   ▼
-                       TubeTapper Bot (bot.py)
-            (Receives update via Long-Polling or Webhook)
-                                   │
-                   Rate Limiter & Access Whitelist
-                                   │
-                       Check Cache for File ID
-                        │                    │
-                  [Found in Cache]     [Not in Cache]
-                        │                    │
-                Instant Re-Send              ▼
-                  (~0.2s speed)      Acquire Distributed Lock
-                                     (Prevents duplicate downloads)
-                                             │
-                                ┌────────────┴────────────┐
-                                ▼                         ▼
-                        ARQ Background Worker     In-Process Queue
-                         (Scalable worker pool)   (Built-in semaphore)
-                                │                         │
-                                └────────────┬────────────┘
-                                             ▼
-                                  yt-dlp Engine + Proxies
-                                (Mobile clients & Node.js)
-                                             │
-                                 FFmpeg Transcode & Tags
-                                 (iTunes / Deezer artwork)
-                                             │
-                                             ▼
+                              User in Telegram
+                          (Sends URL or song name)
+                                     │
+                                     ▼
+                         TubeTapper Bot (bot.py)
+            (Long-Polling or Webhook + AIORateLimiter)
+                                     │
+         Whitelist, SSRF / Redirect Guard, & Redis Rate Limiter
+                                     │
+                     Check Redis / SQLite Cache (file_id)
+                      │                                │
+                [Cache Hit]                      [Cache Miss]
+                      │                                │
+              Instant Re-Send                          ▼
+                (~0.2s speed)             Queue Admission Check +
+                                     Atomic Lua Stampede Lock (Pub/Sub)
+                                                       │
+                                      ┌────────────────┴────────────────┐
+                                      ▼                                 ▼
+                              ARQ Worker Pool                    In-Process Queue
+                             (Scalable workers)                  (Bounded semaphore)
+                                      │                                 │
+                                      └────────────────┬────────────────┘
+                                                       ▼
+                          Multi-Engine Extraction + Anti-Bot Guard
+                       (yt-dlp + curl_cffi TLS + Node.js + gallery-dl)
+                               (Rotating Proxies & Cookie Pools)
+                                                       │
+                                                       ▼
+                           FFmpeg / ffprobe Processing & Tagging
+                       (MP4 Remux, MP3/M4A Audio, Artwork & Duration)
+                                                       │
+                                                       ▼
                                     Telegram API Gateway
-                             (Upload file & cache file_id)
+                         (Flood-Aware Retries, Upload & Cache file_id)
 ```
 
 ---
@@ -90,33 +111,35 @@ TubeTapper is a high-throughput Telegram bot built to make downloading music, vi
 ## 🚀 Quickstart
 
 ### Prerequisites
-* **Python 3.12+** and **FFmpeg 6.1+**
-* **Telegram Bot Token** (get one free from [@BotFather](https://t.me/BotFather) on Telegram)
+* **Python 3.12+**
+* **FFmpeg & ffprobe** (FFmpeg 6.1+ recommended)
+* **Node.js 18+** (used by `yt-dlp` JS challenge solving)
+* **Telegram Bot Token** (free from [@BotFather](https://t.me/BotFather))
 
 ---
 
 ### Method 1: Docker Compose (Easiest & Recommended)
 
-This sets up the bot, Redis cache, and background workers in one command:
+Starts the bot, Redis 7 cache, and background worker containers together:
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/YourUsername/TubeTapper.git
+git clone https://github.com/Eyeyuel/TubeTapper.git
 cd TubeTapper
 
 # 2. Create your environment file from the template
 cp .env.example .env
 
-# 3. Edit .env and paste your Telegram bot token
+# 3. Edit .env and paste your TELEGRAM_BOT_TOKEN
 nano .env
 
-# 4. Start the stack
-docker compose up -d
+# 4. Build and start the stack
+docker compose up -d --build
 ```
 
 View live logs:
 ```bash
-docker compose logs -f bot
+docker compose logs -f bot worker
 ```
 
 ---
@@ -145,32 +168,40 @@ python3 bot.py
 
 | Command | Description |
 | :--- | :--- |
-| `/start` | Open the welcome screen and see what the bot can do. |
+| `/start` | Open the welcome panel explaining instant downloads and quick shortcuts. |
 | `/search <query>` | Search YouTube for songs and pick from the top 5 results. |
-| `/settings` | Customize your download mode (Auto, Ask, Audio, Video) and preferred quality. |
-| `/status` | Check if the bot is online, active download counts, and queue depth. |
-| `/help` | View tips, usage guidelines, and limits. |
+| `/settings` | Switch download mode (`Smart Auto`, `Ask Every Time`, `Always Audio`, `Always Video`) and default quality. |
+| `/status` | View bot status and queue stats (plus engine/cache/proxy diagnostics for `ADMIN_USERS`). |
+| `/help` | View quick instructions, supported platforms, and file limits. |
 
-*You can also just send a song name directly in chat (e.g. `Billie Eilish Birds of a Feather`) to search immediately!*
+*You can also type any song name directly in chat (e.g., `Billie Eilish Birds of a Feather`) to search immediately.*
 
 ---
 
-## 📈 Scaling for Heavy Traffic
+## 📈 Scaling, Anti-Bot & Security
 
-TubeTapper is built to easily handle high traffic:
+TubeTapper is engineered for high concurrency and hostile network edges:
 
-* **Redis Caching**: Cached files send in ~0.2s without downloading or using server bandwidth.
-* **Cache Stampede Protection**: If hundreds of people request the same viral song at once, only 1 download runs while everyone else waits for the instant cached copy.
-* **Distributed Workers**: Scale background download workers across multiple containers:
+* **Zero-SQLite Redis Hot Paths**: User settings are stored in Redis Hashes (`tubetapper:user:<id>:prefs`) with negative-cached defaults and bounded RAM LRU fallback so high bursts never open SQLite on every request.
+* **Stampede Locks & Pub/Sub Wakeup**: Atomic Lua token locks ensure only 1 worker downloads a viral link concurrently while waiting requests wake immediately via Redis Pub/Sub (`tubetapper:ready:*`).
+* **Backpressure & Telegram Rate-Limit Protection**: Bounded metadata/search semaphores, Redis metadata & search caches, `MAX_QUEUE_DEPTH` admission control (cached requests still bypass immediately), `AIORateLimiter`, global `RetryAfter` flood-freeze synchronization across workers, and Redis Lua sliding-window per-user rate limiting.
+* **Non-Blocking Anti-Bot Resilience**: `DomainAntiBotGuard` coordinates per-platform pacing and distributed cooldowns (`arq.Retry(defer=...)`), paired with `curl_cffi` TLS impersonation rotation, `YOUTUBE_PO_TOKEN`, rotating proxy pools (`YOUTUBE_PROXY_POOL`), and per-platform cookie pools (`YOUTUBE_COOKIES_FILES`, `INSTAGRAM_COOKIES_FILES`, `TIKTOK_COOKIES_FILES`, `FACEBOOK_COOKIES_FILES`, `TWITTER_COOKIES_FILES`, plus auto-discovered `cookies_<platform>.txt` / `cookies_<platform>_*.txt` files).
+* **Security Hardening**:
+  * Domain allowlisting (`is_supported_platform_url`) plus hop-by-hop SSRF IP checks (`is_safe_public_url` blocking loopback, private, link-local metadata `169.254.169.254`, and unsafe redirects across shortlinks, CDN assets, `ffprobe`, and thumbnails).
+  * CRLF header sanitization on `ffprobe`, strict callback payload allowlists (`fmt:`, `plfmt:`, `set_mode:`, `set_aud:`, `set_vid:`, `set_fmt:`), cross-chat cancellation guards (`cancel_pl:`), and isolated per-job temp folders (`worker_{pid}/job_{uuid}`).
+  * User-friendly error messages that never leak server file paths, tokens, or internal config.
+* **Distributed Workers & Local Bot API (2GB Uploads)**:
   ```bash
   docker compose up -d --scale worker=5
   ```
-* **Local Bot API Server (2GB Uploads)**: By default, Telegram limits bot uploads to 50MB. Connecting TubeTapper to a local Bot API server increases this limit to **2,000MB (2GB)** with zero-copy local file transfers.
-* **Hot-Track Cache Pre-Warming**: Pre-cache trending Billboard and YouTube hits so popular music is already cached when users ask for it:
+  Connecting a self-hosted Telegram Bot API server (`TELEGRAM_API_SERVER_URL`) raises Telegram's upload cap from **50MB to 2GB**.
+* **Hot-Track Cache Pre-Warming & Monitoring**:
   ```bash
   python3 scripts/prewarm_cache.py --max-per-query 10
   ```
-* **Monitoring**: Prometheus metrics are available at `:9090` to track downloads, cache hit rates, and queue levels.
+  Prometheus metrics are served on `:9090`.
+
+See [.env.example](./.env.example) for all configuration options. *(Note: On production servers where platforms such as Reddit, Instagram, or Facebook restrict anonymous datacenter IPs, configuring rotating residential proxies and aged service cookies unlocks consistent high-volume extraction.)*
 
 ---
 
@@ -178,40 +209,41 @@ TubeTapper is built to easily handle high traffic:
 
 ```
 TubeTapper/
-├── bot.py                  # Main Telegram bot handlers, commands & menus
-├── downloader.py           # yt-dlp & FFmpeg media extraction engine
-├── worker.py               # Distributed background worker for task queues
-├── config.py               # Application configuration and settings loader
+├── bot.py                  # Telegram handlers, Smart Auto/Ask UX, menus & rate-limited routing
+├── downloader.py           # yt-dlp, FFmpeg/ffprobe, Reddit/social fallbacks & clean error formatting
+├── worker.py               # Distributed ARQ worker with stampede locks & non-blocking retries
+├── config.py               # Environment configuration loader
 ├── helpers/
 │   ├── antibot.py          # Cookie pool rotation, TLS impersonation & distributed cooldowns
-│   ├── artwork.py          # iTunes / Deezer artwork search, 1:1 cropping & in-place ID3 tagging
-│   ├── cache.py            # Dual-layer Redis + SQLite cache, Lua stampede locks & Pub/Sub wakeup
-│   ├── delivery.py         # Shared Telegram media/carousel delivery, retry & caching helper
-│   ├── gallery.py          # gallery-dl photo post & carousel extraction fallback
-│   ├── platforms.py        # Multi-platform URL parser, normalization & redirect SSRF guard
-│   ├── title_cleaner.py    # Strips YouTube junk tags & parses Artist - Title
-│   ├── queue_manager.py    # Download concurrency limiter & live throttled queue position updates
-│   ├── telegram_retry.py   # Automatic retries with backoff & global flood freeze gate
-│   ├── proxy_manager.py    # Rotating proxy pool with automatic cooldowns
-│   ├── rate_limiter.py     # Redis sliding-window + bounded RAM per-user rate limiter
-│   ├── cleanup.py          # Recursive orphaned file pruner across worker directories
+│   ├── artwork.py          # iTunes / Deezer lookup, SSRF-safe 1:1 cropping & MP3/M4A tagging
+│   ├── cache.py            # Redis + SQLite cache, Redis Hash prefs, Lua locks & Pub/Sub wakeup
+│   ├── cleanup.py          # Recursive orphaned file pruner across worker job directories
+│   ├── delivery.py         # Single/album Telegram delivery (chunked up to 20 items) & caching
+│   ├── gallery.py          # gallery-dl, yt-dlp carousel & old.reddit.com JSON fallbacks
+│   ├── logger.py           # Colored console & JSON structured logger
 │   ├── metrics.py          # Prometheus metrics collection & /metrics HTTP server
-│   └── logger.py           # Colored console & JSON structured logger
+│   ├── platforms.py        # Domain allowlist, canonical URL keys & hop-by-hop redirect SSRF guards
+│   ├── progress.py         # Throttled in-place status messages & progress bar rendering
+│   ├── proxy_manager.py    # Rotating proxy pool with automatic cooldowns
+│   ├── queue_manager.py    # Concurrency limiter & live queue position updates
+│   ├── rate_limiter.py     # Redis atomic Lua sliding-window + bounded RAM per-user rate limiter
+│   ├── telegram_retry.py   # Retries with exponential backoff & global RetryAfter freeze gate
+│   └── title_cleaner.py    # Strips YouTube junk tags & parses Artist - Title
 ├── scripts/
-│   └── prewarm_cache.py    # Script to discover and pre-cache trending hits
-├── tests/                  # 158 automated unit and integration tests
+│   └── prewarm_cache.py    # Script to pre-cache trending hits into Telegram file_id storage
+├── tests/                  # 171 automated unit and integration tests
 ├── deploy/
-│   └── youtube-bot.service # Ready-to-use Linux systemd service template
+│   └── youtube-bot.service # Linux systemd service template
 ├── docker-compose.yml      # Docker Compose setup (Bot, Worker, Redis, Nginx)
 ├── Dockerfile              # Production Docker image with FFmpeg & Node.js
-└── .env.example            # Professional configuration template
+└── .env.example            # Configuration template with full documentation
 ```
 
 ---
 
 ## 🧪 Automated Tests
 
-The project includes **158 unit and integration tests** testing multi-platform downloads, 10k-scale resilience, cache operations, format selectors, error recovery, and safeguards:
+The project includes **171 automated unit and integration tests** covering multi-platform URL parsing, redirect SSRF guards, Smart Auto / Ask UX flows, Instagram/TikTok/Facebook/Reddit fallbacks, callback validation, cache stampede resistance, rate limiting, and error formatting:
 
 ```bash
 source .venv/bin/activate

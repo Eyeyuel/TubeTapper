@@ -44,8 +44,11 @@ from config import config
 from downloader import (
     AudioDownloader,
     format_download_error,
+    format_search_error,
+    format_upload_error,
     get_short_error_reason,
     probe_media_duration,
+    select_most_informative_error,
 )
 from helpers.antibot import resolve_cookies_for_platform
 from helpers.cache import cache_manager
@@ -794,7 +797,7 @@ async def execute_search(
             return
         except Exception as exc:
             logger.error(f"Search error for '{query}': {exc}")
-            await update_status_message(status_msg, f"❌ *Search failed:*\n`{str(exc)[:120]}`")
+            await update_status_message(status_msg, format_search_error(exc))
             return
 
     if not results:
@@ -896,6 +899,8 @@ async def _try_gallery_fallback_and_deliver(
         return True
     except Exception as gallery_exc:
         logger.warning(f"Gallery extraction fallback failed for {url}: {gallery_exc}")
+        if probe_meta is not None:
+            probe_meta["last_error"] = gallery_exc
         return False
     finally:
         shutil.rmtree(gallery_dir, ignore_errors=True)
@@ -945,6 +950,7 @@ async def handle_single_track(
                     return
             except Exception:
                 pass
+        gallery_meta: Dict[str, Any] = {}
         delivered = await _try_gallery_fallback_and_deliver(
             url=url,
             platform=platform,
@@ -953,11 +959,13 @@ async def handle_single_track(
             status_msg=status_msg,
             reply_to=reply_to,
             video_id=video_id,
+            probe_meta=gallery_meta,
         )
         if not delivered:
             metrics.increment("downloads_failed")
+            err_to_format = gallery_meta.get("last_error") or "There is no video in this post"
             await update_status_message(
-                status_msg, format_download_error("There is no video in this post", platform=platform)
+                status_msg, format_download_error(err_to_format, platform=platform)
             )
         return
 
@@ -1275,7 +1283,9 @@ async def handle_single_track(
                     downloader.download_audio, url, None, audio_format, bitrate
                 )
             except Exception as exc:
+                err_to_format: Any = exc
                 if should_try_gallery_fallback(platform, exc):
+                    gallery_meta: Dict[str, Any] = {}
                     delivered = await _try_gallery_fallback_and_deliver(
                         url=url,
                         platform=platform,
@@ -1285,14 +1295,19 @@ async def handle_single_track(
                         reply_to=reply_to,
                         video_id=video_id,
                         allow_single_video=is_video,
+                        probe_meta=gallery_meta,
                     )
                     if delivered:
                         return
+                    if gallery_meta.get("last_error"):
+                        err_to_format = select_most_informative_error(
+                            exc, gallery_meta["last_error"], platform=platform
+                        )
 
-                logger.error(f"Download error for {url}: {exc}")
+                logger.error(f"Download error for {url}: {err_to_format}")
                 metrics.increment("downloads_failed")
                 await update_status_message(
-                    status_msg, format_download_error(exc, platform=platform)
+                    status_msg, format_download_error(err_to_format, platform=platform)
                 )
                 return
 
@@ -1342,7 +1357,7 @@ async def handle_single_track(
                 logger.error(f"Failed to upload media to Telegram: {exc}")
                 metrics.increment("downloads_failed")
                 await update_status_message(
-                    status_msg, f"❌ *Upload failed:*\n`{str(exc)[:150]}`"
+                    status_msg, format_upload_error(exc)
                 )
             finally:
                 downloader.cleanup_files(audio_path, thumb_path)
@@ -1381,7 +1396,7 @@ async def handle_playlist(
             except Exception as exc:
                 logger.error(f"Failed to extract playlist info for {url}: {exc}")
                 await update_status_message(
-                    status_msg, f"❌ *Failed to read playlist:*\n`{str(exc)[:150]}`"
+                    status_msg, format_download_error(exc, platform=detect_platform(url))
                 )
                 return
 
@@ -1440,7 +1455,7 @@ async def handle_playlist(
     except Exception as exc:
         logger.error(f"Failed to extract playlist info for {url}: {exc}")
         await update_status_message(
-            status_msg, f"❌ *Failed to read playlist:*\n`{str(exc)[:150]}`"
+            status_msg, format_download_error(exc, platform=detect_platform(url))
         )
         ACTIVE_PLAYLIST_CANCELLATIONS.pop(chat_id, None)
         return
@@ -1508,7 +1523,7 @@ async def handle_playlist(
             if error:
                 skipped_count += 1
                 logger.warning(f"Skipping track {index}/{total_tracks}: {error}")
-                clean_reason = get_short_error_reason(error)
+                clean_reason = get_short_error_reason(error, platform=detect_platform(url))
                 await update_status_message(
                     status_msg,
                     f"📋 *Playlist:* {safe_title}\n"
@@ -1958,7 +1973,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await execute_search(text, update, context)
         else:
             await update.effective_message.reply_text(
-                "Please send a valid YouTube, TikTok, Instagram, Facebook, or X link, "
+                "Please send a valid link (YouTube, TikTok, Instagram, Facebook, X, Reddit, SoundCloud, etc.), "
                 "or type a song name to search. Type /help for instructions.",
                 parse_mode="Markdown",
             )

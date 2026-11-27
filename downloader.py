@@ -1358,218 +1358,463 @@ class AudioDownloader:
                 logger.warning(f"Failed to remove file {p}: {e}")
 
 
-def format_download_error(exc: Union[Exception, str], platform: Optional[str] = None) -> str:
-    """Formats raw yt-dlp, gallery-dl, ffmpeg, or network exceptions into Telegram markdown."""
+def _classify_download_error(exc: Union[Exception, str], platform: Optional[str] = None) -> str:
+    """Maps raw extractor/network exceptions to a canonical user-facing error category."""
     err = str(exc).lower()
-    source_name = get_platform_display_name(platform) if platform else "YouTube"
 
-    # 0. Live Streams Not Supported
-    if any(k in err for k in ["live_stream_unsupported", "this live event will begin", "live stream is offline"]):
-        return (
-            "📡 *Live Streams Not Supported*\n\n"
-            f"This {source_name} broadcast is currently live and cannot be recorded.\n"
-            "💡 *Tip:* Try again after the broadcast finishes as a saved VOD."
-        )
+    # Strip yt-dlp's generic cookie authentication footer so it does not mask specific causes
+    # like deleted/404 posts, rate limits, geo-blocks, or unavailable formats.
+    for marker in (
+        "use --cookies-from-browser",
+        "use --cookies",
+        "for more information, see  https://github.com/yt-dlp/yt-dlp/wiki",
+        "how-do-i-pass-cookies-to-yt-dlp",
+    ):
+        idx = err.find(marker)
+        if idx != -1:
+            err = err[:idx].strip()
 
-    # 0b. Facebook Stories Not Supported
+    # 0. Unsupported link types by design (Live Streams & Facebook Stories)
+    if any(k in err for k in ("live_stream_unsupported", "this live event will begin", "live stream is offline", "live stream")):
+        return "live_stream"
     if "facebook_story_unsupported" in err:
-        return (
-            "📖 *Facebook Stories Not Supported*\n\n"
-            "Facebook 24-hour Stories cannot be extracted publicly.\n"
-            "💡 *Tip:* Try sharing a Facebook Reel, Video post, or Photo post instead!"
-        )
+        return "facebook_story"
 
-    # 1. Age-Restricted Content (Check before general sign-in checks)
-    if any(k in err for k in ["confirm your age", "age-restricted", "inappropriate for some users"]):
-        return (
-            "🔞 *Age-Restricted Track*\n\n"
-            f"This media is age-restricted on {source_name} and requires account authentication to download."
-        )
-
-    # 1b. Registered-Users / Restricted Group / Login-Only Content
+    # 1. Policy / account-tier restrictions
+    if any(k in err for k in ("confirm your age", "age-restricted", "inappropriate for some users")):
+        return "age_restricted"
+    if any(k in err for k in ("join this channel", "members-only", "payment required", "subscribers-only", "subscription required")):
+        return "members_only"
     if any(
         k in err
-        for k in [
+        for k in (
+            "not available in your country",
+            "available in your country",
+            "copyright grounds",
+            "contains content from",
+            "who has blocked it",
+            "blocked in your country",
+            "geo-restricted",
+        )
+    ):
+        return "region_blocked"
+    if any(k in err for k in ("exceeds limit", "exceeds_limit", "file too large")):
+        return "file_too_large"
+
+    # 2. Upstream server 5xx & network timeouts
+    if any(
+        k in err
+        for k in (
+            "http error 500",
+            "http error 502",
+            "http error 503",
+            "http error 504",
+            "internal server error",
+            "service unavailable",
+            "bad gateway",
+            "server error",
+        )
+    ):
+        return "server_error"
+    if any(
+        k in err
+        for k in (
+            "network is unreachable",
+            "errno 101",
+            "connection reset",
+            "remotedisconnected",
+            "timed out",
+            "timeouterror",
+            "name resolution",
+            "connection refused",
+            "unreachable",
+        )
+    ):
+        return "timeout"
+
+    # 3. Facebook's empty /media/set/?set= URL returns HTTP 404 when private/auth-gated
+    if "media/set/?set=" in err:
+        return "login_required"
+
+    # 4. Requested format unavailable (before generic unavailable/no-media checks)
+    if any(k in err for k in ("requested format is not available", "no video formats found")):
+        return "format_unavailable"
+
+    # 5. Text-only or media-less social posts (skip when Facebook warns about login state)
+    if (
+        any(
+            k in err
+            for k in (
+                "there is no video in this post",
+                "empty media response",
+                "does not contain any media",
+                "no media found",
+                "no video could be found",
+                "no video found",
+            )
+        )
+        and "without being logged-in" not in err
+    ):
+        return "no_media"
+
+    # 6. Rate limits vs security/bot verification blocks (before generic login checks)
+    if any(k in err for k in ("http error 429", "too many requests", "rate-limit", "rate limit", " 429")):
+        return "rate_limited"
+
+    # 7. Reddit-specific auth/subreddit gates (before generic "private" keyword matching)
+    if platform == "reddit" and any(k in err for k in ("quarantined subreddit", "private subreddit")):
+        return "reddit_restricted_subreddit"
+    if platform == "reddit" and any(k in err for k in ("account authentication is required", "unable to access the reddit api")):
+        return "reddit_auth"
+
+    # 8. Deleted, removed, or private links (check before login walls when both cookies hint and 404/deleted appear)
+    has_explicit_login_phrase = any(
+        k in err
+        for k in (
             "only available for registered users",
             "only available to registered users",
             "registered users who follow",
+            "registered users",
             "account authentication is required",
-            "quarantined subreddit",
-            "private subreddit",
             "unable to access the reddit api",
-            "use --cookies",
-            "media/set/?set=",
-        ]
-    ):
-        if platform == "reddit":
-            if any(k in err for k in ("quarantined subreddit", "private subreddit")):
-                return (
-                    "🔒 *Restricted Reddit Subreddit*\n\n"
-                    "This subreddit is private or quarantined and requires an approved Reddit account.\n"
-                    "💡 *Tip:* Try a link from a public subreddit instead."
-                )
-            return (
-                "🔒 *Reddit Access Restricted*\n\n"
-                "Reddit is currently blocking anonymous access to this post or requires a logged-in account to view it.\n"
-                "💡 *Tip:* Please try another public Reddit link or try again later."
-            )
-        return (
-            f"🔒 *Login Required on {source_name}*\n\n"
-            f"This {source_name} link cannot be extracted because {source_name} requires authentication "
-            "(it may be a friends-only post, private group, or login-gated account).\n"
-            "💡 *Tip:* Please send a *public post or public Reel* instead!"
+            "without being logged-in",
+            "login required",
+            "login_required",
+            "accounts/login",
+            "challenge_required",
+            "requires authentication",
+            "this account is private",
+            "private account",
+            "follow this account",
         )
+    )
+    if not has_explicit_login_phrase and any(
+        k in err
+        for k in (
+            "private video",
+            "this playlist is private",
+            "private playlist",
+            "this video has been removed",
+            "video unavailable",
+            "deleted by the uploader",
+            "has been deleted",
+            "post has been deleted",
+            "no status found",
+            "status not found",
+            "tweet is unavailable",
+            "post is unavailable",
+            "content isn't available",
+            "content is not available",
+            "account has been suspended",
+            "suspended",
+            "user not found",
+            "channel does not exist",
+            "playlist does not exist",
+            "http error 404",
+            "404 not found",
+            "does not exist",
+            "not found",
+            "private",
+            "removed",
+            "unavailable",
+        )
+    ):
+        return "unavailable"
 
-    # 2. Bot Verification, Rate-Limits & Login Walls
+    # 8. Bot verification / anti-abuse / network security blocks
     if any(
         k in err
-        for k in [
+        for k in (
             "confirm you’re not a bot",
             "confirm you're not a bot",
             "not a bot",
             "bot verification",
-            "http error 429",
+            "blocked by network security",
+            "verify you are human",
+            "cloudflare",
+            "just a moment",
+            "captcha",
+            "access denied",
+            "http error 403",
+            "403 forbidden",
             "401 unauthorized",
             "unauthorized",
-            "too many requests",
-            "rate-limit",
-            "rate limit",
-            "login required",
-            "login_required",
             "without being logged-in",
-            "accounts/login",
-            "challenge_required",
-        ]
+        )
     ):
+        return "bot_blocked"
+
+    # 10. Genuine login-only / follower-only content
+    if has_explicit_login_phrase or any(k in err for k in ("sign in to view", "requires login")):
+        return "login_required"
+
+    # 11. Unsupported link structure or empty extractor output
+    if any(k in err for k in ("unsupported url", "no media files extracted", "is not a valid url", "http error 400", "bad request")):
+        return "unsupported_url"
+
+    return "unknown"
+
+
+def select_most_informative_error(
+    primary_exc: Union[Exception, str],
+    secondary_exc: Optional[Union[Exception, str]],
+    platform: Optional[str] = None,
+) -> Union[Exception, str]:
+    """Picks the most specific failure between primary yt-dlp and secondary gallery fallback errors."""
+    if secondary_exc is None or not str(secondary_exc).strip():
+        return primary_exc
+
+    generic_categories = {"unknown", "unsupported_url", "no_media", "format_unavailable"}
+    primary_cat = _classify_download_error(primary_exc, platform=platform)
+    secondary_cat = _classify_download_error(secondary_exc, platform=platform)
+
+    if secondary_cat not in generic_categories:
+        return secondary_exc
+    if primary_cat in generic_categories and secondary_cat != "unsupported_url":
+        return secondary_exc
+    return primary_exc
+
+
+_PLATFORM_MEDIA_HINTS = {
+    "youtube": "public YouTube video, Short, or playlist",
+    "tiktok": "public TikTok video or photo slideshow",
+    "instagram": "public post or public Reel",
+    "facebook": "public post or public Reel",
+    "twitter": "public X / Twitter post with a video, GIF, or photo",
+    "reddit": "public Reddit post with a video, GIF, or image",
+    "soundcloud": "public SoundCloud track or playlist",
+    "bandcamp": "public Bandcamp track or album",
+    "pinterest": "public Pinterest pin or video",
+    "snapchat": "public Snapchat Spotlight or video",
+    "twitch": "public Twitch clip or saved video",
+    "threads": "public Threads post with a video or photo",
+}
+
+
+def _platform_media_hint(platform: Optional[str], source_name: str) -> str:
+    """Returns natural platform-specific wording for what kind of public link to send."""
+    if platform in _PLATFORM_MEDIA_HINTS:
+        return _PLATFORM_MEDIA_HINTS[platform]
+    if source_name in ("Media", "YouTube"):
+        return "public post, video, or photo"
+    return f"public {source_name} post or video"
+
+
+def format_download_error(exc: Union[Exception, str], platform: Optional[str] = None) -> str:
+    """Formats raw extractor or network failures into clear, non-technical Telegram messages."""
+    err = str(exc).lower()
+    source_name = get_platform_display_name(platform) if platform else "YouTube"
+    media_hint = _platform_media_hint(platform, source_name)
+    category = _classify_download_error(exc, platform=platform)
+
+    if category == "live_stream":
         return (
-            f"🛡 *Download Blocked by {source_name}*\n\n"
-            f"{source_name} is temporarily rate-limiting or requesting verification for this link.\n"
-            "💡 *Tip:* Make sure this is a *public post or public Reel*, or try again in a moment."
+            "📡 *Live Streams Not Supported*\n\n"
+            f"This {source_name} broadcast is currently live, so we can't download it yet.\n"
+            f"💡 *Tip:* Please send a *{media_hint}*, or try again once the live stream finishes."
         )
 
-    # 3. Server Errors (HTTP 500, 502, 503, 504)
-    if any(k in err for k in ["http error 500", "http error 502", "http error 503", "http error 504", "internal server error", "service unavailable"]):
+    if category == "facebook_story":
         return (
-            f"⚠️ *{source_name} Server Issue*\n\n"
-            f"{source_name}'s media servers returned a temporary server error (HTTP 500).\n"
-            "💡 *Tip:* Please try downloading this item again in a moment."
+            "📖 *Facebook Stories Not Supported*\n\n"
+            "Facebook Stories cannot be downloaded.\n"
+            "💡 *Tip:* Please send a direct link to a *public Facebook Reel, Video, or Photo post* instead."
         )
 
-    # 4. Connection & Network Timeouts
-    if any(k in err for k in ["network is unreachable", "errno 101", "connection reset", "remotedisconnected", "timed out", "timeouterror", "name resolution"]):
+    if category == "age_restricted":
         return (
-            "📡 *Connection Timeout*\n\n"
-            "Lost connection to media servers during download.\n"
-            "💡 *Tip:* Please check back and try again shortly."
+            "🔞 *Age-Restricted Track*\n\n"
+            f"This media is age-restricted on {source_name} and requires account authentication to download.\n"
+            f"💡 *Tip:* Please send a *{media_hint}* without age restrictions."
         )
 
-    # 5. Private or Deleted Content
-    if any(k in err for k in ["private video", "this video has been removed", "video unavailable", "deleted by the uploader", "not found", "does not exist"]):
-        return (
-            "🔒 *Video Unavailable*\n\n"
-            f"This post or video is private, removed, or no longer accessible on {source_name}."
-        )
-
-    # 6. Members-Only / Paid Content
-    if any(k in err for k in ["join this channel", "members-only", "payment required", "subscribers-only"]):
+    if category == "members_only":
         return (
             "👑 *Members-Only Content*\n\n"
-            f"This media requires a {source_name} membership or subscription to access."
+            f"This {source_name} post is for paid members or subscribers only, so we can't download it.\n"
+            f"💡 *Tip:* We can only download free, public content. Please send a *{media_hint}* instead."
         )
 
-    # 7. Copyright & Region Restrictions
-    if any(k in err for k in ["not available in your country", "available in your country", "copyright grounds", "contains content from", "who has blocked it", "blocked in your country"]):
+    if category == "region_blocked":
         return (
             "🌍 *Region Restricted*\n\n"
-            "This media is blocked in our server's region due to copyright or geographic licensing."
+            f"This {source_name} media isn't available to download in our region due to creator or licensing restrictions.\n"
+            "💡 *Tip:* Please try another *public link* for this content."
         )
 
-    # 8. Format / Media Unavailable
-    if any(
-        k in err
-        for k in [
-            "requested format is not available",
-            "no video formats found",
-            "no video found",
-            "no video could be found",
-            "no media found",
-        ]
-    ):
+    if category == "file_too_large":
+        return (
+            "⚠️ *File Too Large*\n\n"
+            "This file exceeds Telegram's upload limit for bots.\n"
+            "💡 *Tip:* Try choosing *Audio (MP3)* or a smaller quality like *480p*, or send a shorter video."
+        )
+
+    if category == "server_error":
+        status_code = next((code for code in ("504", "503", "502", "500") if code in err), "500")
+        return (
+            f"⚠️ *{source_name} Server Issue*\n\n"
+            f"{source_name}'s servers returned a temporary error ({status_code}), so the download couldn't finish.\n"
+            "💡 *Tip:* This is a temporary issue on their side — please try again in a moment."
+        )
+
+    if category == "timeout":
+        return (
+            "📡 *Connection Timeout*\n\n"
+            f"The connection to {source_name} took too long and timed out.\n"
+            "💡 *Tip:* Please try sending your link again in a moment."
+        )
+
+    if category == "format_unavailable":
         return (
             "🎬 *Format Unavailable*\n\n"
-            "The requested media or quality format could not be extracted for this link.\n"
-            "💡 *Tip:* Make sure this is a *public post or Reel*, or try switching format / another link."
+            f"The requested media format or quality isn't available for this {source_name} link.\n"
+            "💡 *Tip:* Try choosing *Audio (MP3)* or a different quality, or send another *public link*."
         )
 
-    # 8b. Unsupported / Restricted Social URL (e.g., Facebook photo.php or friends-only post)
-    if any(k in err for k in ["unsupported url", "no media files extracted"]):
+    if category == "no_media":
+        return (
+            "🖼️ *No Downloadable Media Found*\n\n"
+            f"This {source_name} post doesn't appear to contain a supported video, audio track, or photo we can save "
+            "(for example, it may be a text-only post or poll).\n"
+            f"💡 *Tip:* Please send a direct link to a *{media_hint}*."
+        )
+
+    if category == "unavailable":
+        return (
+            "🔒 *Post or Video Unavailable*\n\n"
+            f"We can't download this {source_name} link because the post was deleted, set to private, or no longer exists.\n"
+            f"💡 *Tip:* Make sure the link opens publicly in your browser, or send another *{media_hint}*."
+        )
+
+    if category == "rate_limited":
+        return (
+            f"⏳ *Too Many Requests — Download Blocked by {source_name}*\n\n"
+            f"{source_name} is temporarily busy right now and paused downloads for a moment.\n"
+            "💡 *Tip:* Please wait a minute and try again, or send a different link."
+        )
+
+    if category == "bot_blocked":
+        return (
+            f"🛡 *Download Blocked by {source_name}*\n\n"
+            f"{source_name} is currently limiting automatic downloads for this link.\n"
+            f"💡 *Tip:* Make sure this is a *{media_hint}*, or try again in a little while."
+        )
+
+    if category == "reddit_restricted_subreddit":
+        return (
+            "🔒 *Restricted Reddit Subreddit*\n\n"
+            "This Reddit community is private or quarantined, so we can't access posts inside it.\n"
+            "💡 *Tip:* Please send a link to a post from a *public subreddit* instead."
+        )
+
+    if category == "reddit_auth":
+        return (
+            "🔒 *Reddit Access Restricted*\n\n"
+            "Reddit is currently blocking anonymous access to this post, so we can't download it right now.\n"
+            "💡 *Tip:* Please try another *public Reddit post with a video, GIF, or image*, or try again later."
+        )
+
+    if category == "login_required":
+        return (
+            f"🔒 *Login Required on {source_name}*\n\n"
+            f"We can't download this {source_name} link because it requires signing in "
+            "(it may be a private account, friends-only post, or private group).\n"
+            f"💡 *Tip:* Please send a link to a *{media_hint}* instead!"
+        )
+
+    if category == "unsupported_url":
         if platform == "facebook":
             return (
                 "🔒 *Facebook Authentication Required*\n\n"
-                "This Facebook post or photo cannot be extracted publicly because Facebook requires authentication for it "
-                "(for example, a friend's post or private album).\n"
+                "This Facebook post or photo cannot be downloaded because it appears to be private, login-protected, "
+                "or from an unsupported page.\n"
                 "💡 *Tip:* Please send a *public Facebook post, public video, or public Reel* instead!"
             )
+        link_scope = "link" if source_name == "Media" else f"{source_name} link"
         return (
-            f"⚠️ *Unsupported or Restricted {source_name} Link*\n\n"
-            f"No downloadable public media was found at this {source_name} link (it may be private, removed, or require login).\n"
-            "💡 *Tip:* Please send a direct link to a *public post, video, Reel, or photo*."
+            f"⚠️ *Unsupported {source_name} Link*\n\n"
+            f"We cannot download this type of {link_scope} (such as a profile page, story, or text-only post).\n"
+            f"💡 *Tip:* Please send a direct link to a *{media_hint}* instead."
         )
 
-    # 9. File Size Limit
-    if any(k in err for k in ["exceeds limit", "exceeds_limit", "file too large"]):
-        return (
-            "⚠️ *File Too Large*\n\n"
-            "The file exceeds Telegram's upload limits.\n"
-            "💡 *Tip:* Try downloading in MP3 or 480p for a smaller file size."
-        )
-
-    # 10. Polished Generic Fallback (NO raw terminal text)
     return (
         "❌ *Download Failed*\n\n"
-        "An unexpected error occurred while processing this link.\n"
-        "💡 *Tip:* Please try again in a moment or try another link."
+        f"We couldn't download this {source_name} link right now.\n"
+        f"💡 *Tip:* Please make sure you sent a valid *{media_hint}*, and try again or send another link."
     )
+
+
+def format_search_error(exc: Union[Exception, str]) -> str:
+    """Formats YouTube search exceptions cleanly without exposing raw errors."""
+    category = _classify_download_error(exc, platform="youtube")
+    if category in ("rate_limited", "bot_blocked"):
+        return (
+            "⏳ *Search Temporarily Limited*\n\n"
+            "YouTube search is temporarily busy right now.\n"
+            "💡 *Tip:* Please try again in a moment, or paste a direct video link instead."
+        )
+    if category == "timeout":
+        return (
+            "📡 *Search Timed Out*\n\n"
+            "Search took too long to respond right now.\n"
+            "💡 *Tip:* Please try again in a few seconds, or paste a direct link."
+        )
+    return (
+        "❌ *Search Unavailable*\n\n"
+        "We couldn't complete that search right now.\n"
+        "💡 *Tip:* Please try another search query in a moment, or paste a direct link instead."
+    )
+
+
+def format_upload_error(exc: Union[Exception, str]) -> str:
+    """Formats Telegram delivery failures cleanly without exposing file paths or internals."""
+    err = str(exc).lower()
+    if any(k in err for k in ("too large", "entity too large", "413", "exceeds")):
+        return (
+            "⚠️ *File Too Large for Telegram*\n\n"
+            "This file is too large for Telegram to receive through our bot.\n"
+            "💡 *Tip:* Try choosing *Audio (MP3)* or a smaller video quality like *480p*."
+        )
+    if any(k in err for k in ("timed out", "timeout", "retry", "flood", "network", "connection")):
+        return (
+            "📡 *Telegram Upload Interrupted*\n\n"
+            "The upload to Telegram timed out or was interrupted due to busy traffic.\n"
+            "💡 *Tip:* Please try downloading this link again in a moment."
+        )
+    return (
+        "❌ *Upload Failed*\n\n"
+        "We finished preparing your file, but couldn't send it to Telegram right now.\n"
+        "💡 *Tip:* Please try again in a moment, or pick a smaller quality like *480p* or *Audio (MP3)*."
+    )
+
+
+_SHORT_ERROR_LABELS = {
+    "live_stream": "Live stream",
+    "facebook_story": "Story unsupported",
+    "timeout": "Connection timeout",
+    "age_restricted": "Age-restricted",
+    "members_only": "Members-only",
+    "region_blocked": "Region-blocked",
+    "file_too_large": "File too large",
+    "format_unavailable": "Format unavailable",
+    "no_media": "No media found",
+    "unavailable": "Video unavailable",
+    "rate_limited": "Bot verification required",
+    "bot_blocked": "Bot verification required",
+    "reddit_restricted_subreddit": "Login required",
+    "reddit_auth": "Login required",
+    "login_required": "Login required",
+    "unsupported_url": "Unsupported link",
+}
 
 
 def get_short_error_reason(exc: Union[Exception, str], platform: Optional[str] = None) -> str:
     """Returns a concise 2-4 word reason for playlist skip progress bars."""
-    err = str(exc).lower()
-    source_name = get_platform_display_name(platform) if platform else "YouTube"
-    if any(k in err for k in ["live_stream_unsupported", "live stream"]):
-        return "Live stream"
-    if any(k in err for k in ["500", "502", "503", "504", "server error"]):
+    category = _classify_download_error(exc, platform=platform)
+    if category == "server_error":
+        source_name = get_platform_display_name(platform) if platform else "YouTube"
         return f"{source_name} server error"
-    if any(k in err for k in ["unreachable", "errno 101", "timed out", "reset"]):
-        return "Connection timeout"
-    if any(k in err for k in ["age-restricted", "confirm your age"]):
-        return "Age-restricted"
-    if any(
-        k in err
-        for k in [
-            "only available for registered users",
-            "only available to registered users",
-            "registered users",
-            "account authentication is required",
-            "quarantined subreddit",
-            "private subreddit",
-            "unable to access the reddit api",
-            "without being logged-in",
-            "login required",
-            "media/set/?set=",
-        ]
-    ):
-        return "Login required"
-    if any(k in err for k in ["private", "removed", "unavailable"]):
-        return "Video unavailable"
-    if any(k in err for k in ["members-only", "join this channel"]):
-        return "Members-only"
-    if any(k in err for k in ["copyright", "country"]):
-        return "Region-blocked"
-    if any(k in err for k in ["format is not available"]):
-        return "Format unavailable"
-    if any(k in err for k in ["confirm you’re not a bot", "confirm you're not a bot", "bot verification", "429", "rate limit", "rate-limit"]):
-        return "Bot verification required"
-    return "Download error"
+    return _SHORT_ERROR_LABELS.get(category, "Download error")
+
 
 

@@ -10,7 +10,12 @@ from typing import Any, Dict, Optional
 import telegram
 
 from config import config
-from downloader import AudioDownloader, format_download_error
+from downloader import (
+    AudioDownloader,
+    format_download_error,
+    format_upload_error,
+    select_most_informative_error,
+)
 from helpers.antibot import (
     domain_guard,
     is_bot_or_rate_limit_error,
@@ -264,6 +269,7 @@ async def process_download_job(ctx: Dict[str, Any], job_data: Dict[str, Any]) ->
             )
             await domain_guard.clear_distributed_cooldown(platform, cache_manager)
         except Exception as exc:
+            err_to_format: Any = exc
             if should_try_gallery_fallback(platform, exc):
                 gallery_dir = Path(config.download_dir) / f"gallery_{os.getpid()}_{chat_id}"
                 try:
@@ -296,18 +302,22 @@ async def process_download_job(ctx: Dict[str, Any], job_data: Dict[str, Any]) ->
                     return {"status": "success", "gallery_count": len(g_paths)}
                 except Exception as gallery_exc:
                     logger.warning(f"[Worker] Gallery fallback also failed for {url}: {gallery_exc}")
+                    if str(gallery_exc) != "Single video cannot be delivered as unrequested audio":
+                        err_to_format = select_most_informative_error(
+                            exc, gallery_exc, platform=platform
+                        )
                 finally:
                     shutil.rmtree(gallery_dir, ignore_errors=True)
 
-            logger.error(f"[Worker] Download failed for {url} (try {job_try}/{max_tries}): {exc}")
-            if _is_permanent_download_error(exc) or job_try >= max_tries:
+            logger.error(f"[Worker] Download failed for {url} (try {job_try}/{max_tries}): {err_to_format}")
+            if _is_permanent_download_error(err_to_format) or job_try >= max_tries:
                 metrics.increment("downloads_failed")
                 await _edit_status_safe(
-                    bot, chat_id, status_msg_id, format_download_error(exc, platform=platform)
+                    bot, chat_id, status_msg_id, format_download_error(err_to_format, platform=platform)
                 )
-                return {"status": "error", "error": str(exc)}
+                return {"status": "error", "error": str(err_to_format)}
 
-            if is_bot_or_rate_limit_error(exc):
+            if is_bot_or_rate_limit_error(err_to_format):
                 cooldown = domain_guard.record_block(platform)
                 await domain_guard.set_distributed_cooldown(platform, cooldown, cache_manager)
                 if ArqRetry is not None:
@@ -368,7 +378,7 @@ async def process_download_job(ctx: Dict[str, Any], job_data: Dict[str, Any]) ->
             if job_try >= max_tries:
                 metrics.increment("downloads_failed")
                 await _edit_status_safe(
-                    bot, chat_id, status_msg_id, f"❌ *Upload failed:*\n`{str(exc)[:150]}`"
+                    bot, chat_id, status_msg_id, format_upload_error(exc)
                 )
                 return {"status": "upload_error", "error": str(exc)}
 
