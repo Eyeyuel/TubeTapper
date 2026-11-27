@@ -174,7 +174,7 @@ async def test_handle_single_track_flow(tmp_path):
 
     with patch("bot.cache_manager.get", new_callable=AsyncMock, return_value=None):
         await handle_single_track(
-            "https://youtu.be/uncached_test_id",
+            "https://music.youtube.com/watch?v=uncached_test_id",
             mock_update,
             mock_context,
             mock_status,
@@ -221,7 +221,7 @@ async def test_handle_single_track_cache_hit_flow():
     mock_downloader.extract_video_id.return_value = "cached_vid_99"
 
     await handle_single_track(
-        "https://youtu.be/cached_vid_99",
+        "https://music.youtube.com/watch?v=cached_vid_99",
         mock_update,
         mock_context,
         mock_status,
@@ -407,7 +407,7 @@ async def test_worker_mode_dispatch_skips_bot_side_lock(monkeypatch):
          patch("bot.cache_manager._is_redis_active", True), \
          patch("bot.cache_manager.acquire_lock") as mock_lock:
         await handle_single_track(
-            "https://youtu.be/vid_worker_q",
+            "https://music.youtube.com/watch?v=vid_worker_q",
             mock_update,
             mock_context,
             mock_status,

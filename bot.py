@@ -2,10 +2,11 @@
 
 import asyncio
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 import hashlib
 import os
 import re
+import shutil
 from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -30,21 +31,52 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+
+try:
+    from telegram.ext import AIORateLimiter
+except ImportError:
+    AIORateLimiter = None
 import httpx
 from telegram.helpers import escape_markdown
 from telegram.request import HTTPXRequest
 
 from config import config
-from downloader import AudioDownloader, format_download_error, get_short_error_reason
+from downloader import (
+    AudioDownloader,
+    format_download_error,
+    get_short_error_reason,
+    probe_media_duration,
+)
+from helpers.antibot import resolve_cookies_for_platform
 from helpers.cache import cache_manager
 from helpers.cleanup import cleanup_orphaned_downloads
 from helpers.delivery import (
     build_delivery_switch_keyboard,
     deliver_cached_media,
+    deliver_gallery_files,
     send_upload_action_safe,
     upload_and_cache_media,
 )
+from helpers.gallery import (
+    download_gallery_media,
+    extract_gallery_or_carousel,
+    should_try_gallery_fallback,
+)
 from helpers.logger import setup_logger
+from helpers.metrics import metrics, start_metrics_server
+from helpers.platforms import (
+    detect_platform,
+    extract_supported_url,
+    get_platform_display_name,
+    is_audio_first_url,
+    is_gallery_capable_platform,
+    is_safe_public_url,
+    is_shortlink_url,
+    is_unsupported_facebook_story_url,
+    is_youtube_watch_prompt_url,
+    resolve_and_validate_redirect,
+    supports_resolution_selection,
+)
 from helpers.progress import (
     render_progress_bar,
     repost_status_message,
@@ -52,10 +84,10 @@ from helpers.progress import (
     update_or_reply_status,
     update_status_message,
 )
+from helpers.proxy_manager import proxy_manager
 from helpers.queue_manager import queue_manager
 from helpers.rate_limiter import rate_limiter
 from helpers.telegram_retry import send_with_retry
-from helpers.metrics import metrics, start_metrics_server
 
 try:
     from arq import create_pool
@@ -75,12 +107,13 @@ YOUTUBE_URL_REGEX = re.compile(
 # Registry of active playlist cancellation events keyed by chat_id
 ACTIVE_PLAYLIST_CANCELLATIONS: Dict[int, asyncio.Event] = {}
 
-# Bounded LRU mapping for long playlist URLs (keeps callback_data within Telegram's 64-byte limit)
-MAX_PENDING_PLAYLIST_URLS = 500
+# Bounded LRU mapping for long playlist and social media URLs (keeps callback_data within Telegram's 64-byte limit)
+MAX_PENDING_PLAYLIST_URLS = 5000
 PENDING_PLAYLIST_URLS: OrderedDict[str, str] = OrderedDict()
+PENDING_MEDIA_URLS: OrderedDict[str, str] = OrderedDict()
 
 # Bounded LRU registry tracking the latest open menu message ID per chat_id
-MAX_ACTIVE_MENUS = 1000
+MAX_ACTIVE_MENUS = 20000
 ACTIVE_MENU_MESSAGES: OrderedDict[int, int] = OrderedDict()
 
 
@@ -104,37 +137,69 @@ async def _safe_delete_by_id(bot: Any, chat_id: int, message_id: int) -> None:
         logger.debug(f"Could not delete message {message_id} in chat {chat_id}: {exc}")
 
 
-async def store_pending_playlist_url(pl_key: str, url: str) -> None:
-    """Stores a playlist URL in Redis (1h TTL) with a bounded in-memory LRU fallback."""
-    PENDING_PLAYLIST_URLS[pl_key] = url
-    PENDING_PLAYLIST_URLS.move_to_end(pl_key)
-    while len(PENDING_PLAYLIST_URLS) > MAX_PENDING_PLAYLIST_URLS:
-        PENDING_PLAYLIST_URLS.popitem(last=False)
+async def _store_pending_url(
+    store: OrderedDict[str, str], redis_prefix: str, key: str, url: str, ttl_sec: int = 3600
+) -> None:
+    """Stores a short-key URL mapping in bounded LRU memory and Redis."""
+    store[key] = url
+    store.move_to_end(key)
+    while len(store) > MAX_PENDING_PLAYLIST_URLS:
+        store.popitem(last=False)
 
     if cache_manager.is_redis_active and getattr(cache_manager, "_redis_client", None):
         try:
-            await cache_manager._redis_client.set(f"tubetapper:pl_url:{pl_key}", url, ex=3600)
+            await cache_manager._redis_client.set(f"{redis_prefix}:{key}", url, ex=ttl_sec)
         except Exception as exc:
-            logger.debug(f"Redis store_pending_playlist_url notice: {exc}")
+            logger.debug(f"Redis store pending URL notice ({redis_prefix}): {exc}")
 
 
-async def resolve_pending_playlist_url(pl_key: str) -> str:
-    """Resolves a playlist URL from memory or Redis, falling back to canonical YouTube playlist URL."""
-    url = PENDING_PLAYLIST_URLS.get(pl_key)
+async def _resolve_pending_url(
+    store: OrderedDict[str, str], redis_prefix: str, key: str
+) -> Optional[str]:
+    """Resolves a short-key URL mapping from bounded LRU memory or Redis."""
+    url = store.get(key)
     if url:
-        PENDING_PLAYLIST_URLS.move_to_end(pl_key)
+        store.move_to_end(key)
         return url
 
     if cache_manager.is_redis_active and getattr(cache_manager, "_redis_client", None):
         try:
-            redis_url = await cache_manager._redis_client.get(f"tubetapper:pl_url:{pl_key}")
+            redis_url = await cache_manager._redis_client.get(f"{redis_prefix}:{key}")
             if redis_url:
                 return redis_url.decode("utf-8") if isinstance(redis_url, bytes) else str(redis_url)
         except Exception as exc:
-            logger.debug(f"Redis resolve_pending_playlist_url notice: {exc}")
+            logger.debug(f"Redis resolve pending URL notice ({redis_prefix}): {exc}")
 
+    return None
+
+
+async def store_pending_playlist_url(pl_key: str, url: str) -> None:
+    """Stores a playlist URL in Redis (1h TTL) with a bounded in-memory LRU fallback."""
+    await _store_pending_url(PENDING_PLAYLIST_URLS, "tubetapper:pl_url", pl_key, url, ttl_sec=3600)
+
+
+async def resolve_pending_playlist_url(pl_key: str) -> str:
+    """Resolves a playlist URL from memory or Redis, falling back to canonical YouTube playlist URL."""
+    resolved = await _resolve_pending_url(PENDING_PLAYLIST_URLS, "tubetapper:pl_url", pl_key)
+    if resolved:
+        return resolved
     from urllib.parse import quote
     return f"https://www.youtube.com/playlist?list={quote(pl_key, safe='')}"
+
+
+async def store_pending_media_url(media_key: str, url: str) -> None:
+    """Stores a social media URL keyed by compact hash (24h TTL) for 64-byte Telegram callbacks."""
+    await _store_pending_url(PENDING_MEDIA_URLS, "tubetapper:media_url", media_key, url, ttl_sec=86400)
+
+
+async def resolve_pending_media_url(media_key: str) -> str:
+    """Resolves a callback media key back to its full URL (supporting raw URLs, m_ hashes, and YouTube IDs)."""
+    if media_key.startswith("http://") or media_key.startswith("https://"):
+        return media_key
+    resolved = await _resolve_pending_url(PENDING_MEDIA_URLS, "tubetapper:media_url", media_key)
+    if resolved:
+        return resolved
+    return f"https://www.youtube.com/watch?v={media_key}"
 
 
 async def send_upload_action(context: ContextTypes.DEFAULT_TYPE, chat_id: int, is_video: bool = False) -> None:
@@ -142,14 +207,66 @@ async def send_upload_action(context: ContextTypes.DEFAULT_TYPE, chat_id: int, i
     await send_upload_action_safe(context.bot, chat_id, is_video=is_video)
 
 
+_METADATA_SEMAPHORES: Dict[int, asyncio.Semaphore] = {}
+_SEARCH_SEMAPHORES: Dict[int, asyncio.Semaphore] = {}
+
+
+def _get_loop_semaphore(registry: Dict[int, asyncio.Semaphore]) -> asyncio.Semaphore:
+    """Returns a per-event-loop bounded semaphore for metadata or search requests."""
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
+    sem = registry.get(loop_id)
+    if sem is None:
+        sem = asyncio.Semaphore(getattr(config, "max_concurrent_metadata", 25))
+        registry[loop_id] = sem
+        if len(registry) > 16:
+            registry.clear()
+            registry[loop_id] = sem
+    return sem
+
+
+def _get_metadata_semaphore() -> asyncio.Semaphore:
+    return _get_loop_semaphore(_METADATA_SEMAPHORES)
+
+
+def _get_search_semaphore() -> asyncio.Semaphore:
+    return _get_loop_semaphore(_SEARCH_SEMAPHORES)
+
+
+@asynccontextmanager
+async def _bounded_semaphore(sem: asyncio.Semaphore, timeout: float = 8.0):
+    """Acquires a bounded semaphore with timeout without relying on asyncio.wait_for."""
+    acquire_task = asyncio.create_task(sem.acquire())
+    try:
+        done, _ = await asyncio.wait({acquire_task}, timeout=timeout)
+        if not done:
+            acquire_task.cancel()
+            try:
+                await acquire_task
+            except asyncio.CancelledError:
+                pass
+            raise asyncio.TimeoutError("Search/metadata queue is currently busy")
+        acquire_task.result()
+    except BaseException:
+        if not acquire_task.done():
+            acquire_task.cancel()
+        raise
+
+    try:
+        yield
+    finally:
+        sem.release()
+
+
 async def get_user_preferences(user_id: int) -> Tuple[str, str, str]:
     """Retrieves user's download_mode, audio_format, and video_quality.
-    
+
     Returns: (download_mode, audio_format, video_quality)
     """
-    mode = await cache_manager.get_user_setting(user_id, "download_mode", "auto")
-    audio_fmt = await cache_manager.get_user_setting(user_id, "audio_format", "mp3_320")
-    vid_fmt = await cache_manager.get_user_setting(user_id, "video_quality", None)
+    bundle = await cache_manager.get_user_preferences_bundle(user_id)
+    mode = bundle.get("download_mode", "auto")
+    audio_fmt = bundle.get("audio_format", "mp3_320")
+    vid_fmt = bundle.get("video_quality")
 
     # 1. Handle legacy stored video format in audio_format
     if audio_fmt in ("mp4", "mp4_480", "mp4_720", "mp4_1080"):
@@ -282,25 +399,72 @@ def build_settings_keyboard(
     return InlineKeyboardMarkup(keyboard)
 
 
-def build_format_picker_keyboard(media_id: str, is_playlist: bool = False) -> InlineKeyboardMarkup:
-    """Builds interactive 6-button keyboard for selecting audio or video resolution, with Cancel."""
+def build_format_picker_keyboard(
+    media_id: str,
+    is_playlist: bool = False,
+    single_video_quality: bool = False,
+) -> InlineKeyboardMarkup:
+    """Builds interactive format picker keyboard tailored to multi-resolution or fixed-HD platforms."""
     prefix = "plfmt" if is_playlist else "fmt"
+    if single_video_quality and not is_playlist:
+        video_row = [
+            InlineKeyboardButton(
+                "🎬 Download Video (Original HD)",
+                callback_data=f"{prefix}:mp4_hd:{media_id}",
+                style="primary",
+            )
+        ]
+    else:
+        video_row = [
+            InlineKeyboardButton("🎬 480p Fast", callback_data=f"{prefix}:mp4_480:{media_id}"),
+            InlineKeyboardButton("🎬 720p HD", callback_data=f"{prefix}:mp4_720:{media_id}", style="primary"),
+            InlineKeyboardButton("🎬 1080p FHD", callback_data=f"{prefix}:mp4_1080:{media_id}"),
+        ]
+
     keyboard = [
         [
             InlineKeyboardButton("🎵 MP3 192k", callback_data=f"{prefix}:mp3_192:{media_id}"),
             InlineKeyboardButton("🎧 MP3 320k", callback_data=f"{prefix}:mp3_320:{media_id}", style="primary"),
             InlineKeyboardButton("⚡ M4A Native", callback_data=f"{prefix}:m4a:{media_id}"),
         ],
-        [
-            InlineKeyboardButton("🎬 480p Fast", callback_data=f"{prefix}:mp4_480:{media_id}"),
-            InlineKeyboardButton("🎬 720p HD", callback_data=f"{prefix}:mp4_720:{media_id}", style="primary"),
-            InlineKeyboardButton("🎬 1080p FHD", callback_data=f"{prefix}:mp4_1080:{media_id}"),
-        ],
+        video_row,
         [
             InlineKeyboardButton("✖️ Cancel", callback_data="cb:dismiss"),
         ],
     ]
     return InlineKeyboardMarkup(keyboard)
+
+
+def build_smart_youtube_picker_keyboard(
+    media_id: str,
+    default_audio: str = "mp3_320",
+    default_video: str = "mp4_720",
+) -> InlineKeyboardMarkup:
+    """Builds a 2-button Audio vs Video picker using user defaults for Smart Auto YouTube watch links."""
+    aud_labels = {
+        "mp3_192": "🎵 Audio (MP3 192k)",
+        "mp3_320": "🎧 Audio (MP3 320k)",
+        "m4a": "⚡ Audio (M4A)",
+    }
+    vid_labels = {
+        "mp4_480": "🎬 Video (480p)",
+        "mp4_720": "🎬 Video (720p HD)",
+        "mp4_1080": "🎬 Video (1080p FHD)",
+    }
+    aud_btn = InlineKeyboardButton(
+        aud_labels.get(default_audio, "🎧 Audio (MP3 320k)"),
+        callback_data=f"fmt:{default_audio}:{media_id}",
+        style="primary",
+    )
+    vid_btn = InlineKeyboardButton(
+        vid_labels.get(default_video, "🎬 Video (720p HD)"),
+        callback_data=f"fmt:{default_video}:{media_id}",
+        style="primary",
+    )
+    return InlineKeyboardMarkup([
+        [aud_btn, vid_btn],
+        [InlineKeyboardButton("✖️ Cancel", callback_data="cb:dismiss")],
+    ])
 
 
 def build_search_keyboard(results: List[Dict[str, Any]]) -> InlineKeyboardMarkup:
@@ -353,8 +517,14 @@ def restricted(func: Optional[Callable] = None, *, check_rate_limit: bool = True
                     exempt_from_rate_limit = True
 
             if check_rate_limit and user and not exempt_from_rate_limit:
-                if not rate_limiter.is_allowed(user.id):
-                    wait_time = rate_limiter.time_until_allowed(user.id)
+                if cache_manager.is_redis_active:
+                    allowed, wait_time = await rate_limiter.is_allowed_async(
+                        user.id, cache_mgr=cache_manager
+                    )
+                else:
+                    allowed = rate_limiter.is_allowed(user.id)
+                    wait_time = 0.0 if allowed else rate_limiter.time_until_allowed(user.id)
+                if not allowed:
                     logger.warning(
                         f"Rate limit exceeded for user ID {user.id} (retry in {wait_time:.1f}s)"
                     )
@@ -377,9 +547,13 @@ def restricted(func: Optional[Callable] = None, *, check_rate_limit: bool = True
 def _build_start_panel() -> Tuple[str, InlineKeyboardMarkup]:
     """Builds the Home (/start) panel text and navigation keyboard."""
     text = (
-        "🎵 *Welcome to TubeTapper Music Downloader!* 🎧\n\n"
-        "Just paste a YouTube link here, or type the name of a song to search for it!\n\n"
-        "> 💡 *Tip:* You can cancel playlist downloads at any time if they're too long."
+        "🎵 *Welcome to TubeTapper Media Downloader!* 🎧\n\n"
+        "Just send a link from *YouTube, TikTok, Instagram, Facebook, X/Twitter, Reddit, or SoundCloud*, "
+        "or type any song name to search — your download starts automatically right away!\n\n"
+        "• Reels, Shorts & social videos download immediately in HD\n"
+        "• Music links save directly as studio audio\n"
+        "• Standard YouTube videos let you tap *Audio* or *Video* in one step\n\n"
+        "> 💡 *Tip:* Want to pick bitrate or video resolution every time? Tap *Settings → ⚡ Ask Every Time* anytime."
     )
     keyboard = [
         [
@@ -399,10 +573,10 @@ def _build_help_panel() -> Tuple[str, InlineKeyboardMarkup]:
     text = (
         "ℹ️ *How to Use TubeTapper:*\n\n"
         "• *Search:* Type any song or artist name (e.g. `Queen Bohemian Rhapsody`) or use `/search`.\n"
-        "• *Links:* Paste any YouTube video, Shorts, playlist, or Radio Mix URL.\n"
-        "• *Formats:* Audio in *MP3 (192k / 320k HQ)* or *Native M4A*; Video & Shorts in *MP4 (480p / 720p HD / 1080p FHD)*.\n"
+        "• *Links:* Paste any YouTube, TikTok, Instagram, Facebook, X/Twitter, Reddit, Twitch, Vimeo, or SoundCloud URL (videos, reels, music & photo carousels).\n"
+        "• *Formats:* Audio in *MP3 (192k / 320k HQ)* or *Native M4A*; Video & Reels in *MP4 (480p / 720p HD / 1080p FHD)*.\n"
         "• *Settings:* Use /settings to switch modes (`Smart Auto`, `Ask Every Time`, `Always Audio`, `Always Video`).\n\n"
-        "> ⚠️ *Important:* YouTube 'My Mix' links change dynamically. To download a fixed playlist, save the mix to your library first.\n\n"
+        "> ⚠️ *Important:* Private/login-walled posts and dynamic YouTube 'My Mix' links may require server cookies.\n\n"
         "⚙️ *Specifications:*\n"
         f"• Max file size: {config.max_file_size_mb} MB\n"
         f"• Playlist limit: {config.max_playlist_tracks} tracks\n"
@@ -554,7 +728,7 @@ def _render_settings_text(mode: str, audio_fmt: str, vid_fmt: str) -> str:
         "⚙️ *TubeTapper Download Settings*\n\n"
         f"📌 *Active:* `{active_summary}`\n\n"
         "📥 *Download Mode:*\n"
-        "• 🤖 *Smart Auto*: Shorts download as HD Video; music/videos download as High-Quality Audio.\n"
+        "• 🤖 *Smart Auto*: Instantly downloads HD video for Reels/Shorts/social links and audio for music links; lets you choose Audio or Video cleanly for regular YouTube videos.\n"
         "• ⚡ *Ask Every Time*: Prompts you with 6 format buttons whenever you send a link.\n"
         "• 🎵 *Always Audio*: Directly downloads audio from all links.\n"
         "• 🎬 *Always Video*: Directly downloads video from all links.\n\n"
@@ -585,7 +759,7 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def execute_search(
     query: str, update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Performs YouTube search and renders interactive download buttons."""
+    """Performs cached, concurrency-bounded YouTube search and renders interactive buttons."""
     if not update.effective_message:
         return
 
@@ -593,13 +767,35 @@ async def execute_search(
     status_msg = await update.effective_message.reply_text(
         f"🔍 *Searching YouTube for:* `{safe_query}`...", parse_mode="Markdown"
     )
-    downloader = AudioDownloader()
+
+    results = None
     try:
-        results = await asyncio.to_thread(downloader.search_youtube, query, max_results=5)
-    except Exception as exc:
-        logger.error(f"Search error for '{query}': {exc}")
-        await update_status_message(status_msg, f"❌ *Search failed:*\n`{str(exc)[:120]}`")
-        return
+        cached = await cache_manager.get_search_cache(query)
+        if isinstance(cached, list) and cached:
+            results = cached
+    except Exception:
+        pass
+
+    if results is None:
+        downloader = AudioDownloader()
+        try:
+            async with _bounded_semaphore(_get_search_semaphore(), timeout=8.0):
+                results = await asyncio.to_thread(downloader.search_youtube, query, max_results=5)
+            if isinstance(results, list) and results:
+                try:
+                    await cache_manager.set_search_cache(query, results)
+                except Exception:
+                    pass
+        except asyncio.TimeoutError:
+            await update_status_message(
+                status_msg,
+                "⏳ *Search is busy right now.*\nPlease try again in a few seconds or paste a direct link.",
+            )
+            return
+        except Exception as exc:
+            logger.error(f"Search error for '{query}': {exc}")
+            await update_status_message(status_msg, f"❌ *Search failed:*\n`{str(exc)[:120]}`")
+            return
 
     if not results:
         await update_status_message(
@@ -649,6 +845,62 @@ def _resolve_origin_reply_id(update: Update) -> Optional[int]:
     return update.effective_message.message_id if update.effective_message else None
 
 
+async def _try_gallery_fallback_and_deliver(
+    url: str,
+    platform: str,
+    chat_id: int,
+    bot: Any,
+    status_msg: telegram.Message,
+    reply_to: Optional[int],
+    video_id: Optional[str],
+    allow_single_video: bool = True,
+    probe_meta: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Attempts gallery-dl extraction for photo posts/carousels and delivers to Telegram.
+
+    When allow_single_video is False (e.g. Ask Every Time mode or an explicit Audio request),
+    a single extracted video is NOT auto-uploaded so the user still gets their format choice.
+    """
+    gallery_dir = Path(config.download_dir) / f"gallery_{os.getpid()}_{chat_id}"
+    try:
+        await update_status_message(status_msg, "🖼️ *Extracting photo/carousel post...*")
+        gallery_res = await extract_gallery_or_carousel(
+            url=url,
+            output_dir=gallery_dir,
+            cookies_file=resolve_cookies_for_platform(platform, config),
+            proxy=proxy_manager.get_proxy() or config.youtube_proxy,
+            max_items=20,
+            max_file_size_mb=config.max_file_size_mb,
+            primary_fn=download_gallery_media,
+        )
+        media_paths = gallery_res.get("media_paths") or []
+        images = gallery_res.get("images") or []
+        videos = gallery_res.get("videos") or []
+
+        if not allow_single_video and len(media_paths) == 1 and len(videos) == 1 and not images:
+            if probe_meta is not None:
+                probed_dur = await asyncio.to_thread(probe_media_duration, videos[0])
+                probe_meta["duration"] = probed_dur
+                probe_meta["is_single_video"] = True
+            return False
+
+        await deliver_gallery_files(
+            bot=bot,
+            chat_id=chat_id,
+            media_paths=media_paths,
+            reply_to_message_id=reply_to,
+            video_id=video_id if isinstance(video_id, str) else None,
+            cache_mgr=cache_manager,
+        )
+        await safe_delete_message(status_msg)
+        return True
+    except Exception as gallery_exc:
+        logger.warning(f"Gallery extraction fallback failed for {url}: {gallery_exc}")
+        return False
+    finally:
+        shutil.rmtree(gallery_dir, ignore_errors=True)
+
+
 async def handle_single_track(
     url: str,
     update: Update,
@@ -656,63 +908,213 @@ async def handle_single_track(
     status_msg: telegram.Message,
     downloader: AudioDownloader,
     requested_format: Optional[str] = None,
+    from_search: bool = False,
 ) -> None:
-    """Handles downloading and uploading a single YouTube track."""
+    """Handles downloading and uploading a single video, audio track, or social photo carousel."""
     chat_id = update.effective_chat.id
     reply_to = _resolve_origin_reply_id(update)
     user_id = update.effective_user.id if update.effective_user else 0
+    platform = detect_platform(url)
+    platform_label = get_platform_display_name(platform)
 
     mode, default_audio_fmt, default_vid_fmt = await get_user_preferences(user_id)
     video_id = downloader.extract_video_id(url)
+    if not video_id and hasattr(downloader, "get_media_cache_key"):
+        candidate_key = downloader.get_media_cache_key(url)
+        if isinstance(candidate_key, str) and candidate_key:
+            video_id = candidate_key
+
+    if isinstance(video_id, str) and video_id.startswith("m_"):
+        await store_pending_media_url(video_id, url)
+
+    # Direct fast-path for TikTok photo slideshows (yt-dlp matches only /video/; gallery-dl handles /photo/)
+    if platform == "tiktok" and "/photo/" in url.lower():
+        if video_id:
+            try:
+                cached_img = await cache_manager.get(video_id, "img_single")
+                if cached_img and cached_img.get("file_id"):
+                    metrics.increment("downloads_cached")
+                    await deliver_cached_media(
+                        bot=context.bot,
+                        chat_id=chat_id,
+                        cached=cached_img,
+                        format_id="img_single",
+                        reply_to_message_id=reply_to,
+                    )
+                    await safe_delete_message(status_msg)
+                    return
+            except Exception:
+                pass
+        delivered = await _try_gallery_fallback_and_deliver(
+            url=url,
+            platform=platform,
+            chat_id=chat_id,
+            bot=context.bot,
+            status_msg=status_msg,
+            reply_to=reply_to,
+            video_id=video_id,
+        )
+        if not delivered:
+            metrics.increment("downloads_failed")
+            await update_status_message(
+                status_msg, format_download_error("There is no video in this post", platform=platform)
+            )
+        return
 
     if requested_format:
         audio_format = requested_format
     else:
+        prompt_kind: Optional[str] = None
         if mode == "ask":
-            title = "YouTube Video"
-            dur_str = "Unknown"
+            prompt_kind = "full"
+        elif mode == "auto" and not from_search and is_youtube_watch_prompt_url(url):
+            prompt_kind = "smart_yt"
+
+        if prompt_kind is not None:
+            if video_id and is_gallery_capable_platform(platform):
+                try:
+                    cached_img = await cache_manager.get(video_id, "img_single")
+                    if cached_img and cached_img.get("file_id"):
+                        metrics.increment("downloads_cached")
+                        await deliver_cached_media(
+                            bot=context.bot,
+                            chat_id=chat_id,
+                            cached=cached_img,
+                            format_id="img_single",
+                            reply_to_message_id=reply_to,
+                        )
+                        await safe_delete_message(status_msg)
+                        return
+                except Exception:
+                    pass
+
+            default_title = (
+                "Instagram Reel"
+                if (platform == "instagram" and "/reel" in url.lower())
+                else f"{platform_label} Video"
+            )
+            title = default_title
+            duration = 0
             cached_data = None
             if video_id:
                 try:
-                    cached_data = await cache_manager.get(video_id, "mp3_320")
-                    if not cached_data:
-                        cached_data = await cache_manager.get(video_id, "mp4_720")
+                    for probe_fmt in ("mp3_320", "mp4_hd", "mp4_720"):
+                        cached_data = await cache_manager.get(video_id, probe_fmt)
+                        if cached_data:
+                            break
                 except Exception:
                     pass
 
             if cached_data and cached_data.get("title"):
                 title = cached_data["title"]
                 duration = int(cached_data.get("duration") or 0)
-                dur_str = f"{duration // 60}:{duration % 60:02d}" if duration else "Unknown"
             else:
-                try:
-                    info = await asyncio.wait_for(
-                        asyncio.to_thread(downloader.get_video_info, url),
-                        timeout=12.0,
-                    )
-                    title = info.get("title", "YouTube Video")
-                    duration = int(info.get("duration") or 0)
-                    dur_str = f"{duration // 60}:{duration % 60:02d}" if duration else "Unknown"
-                except Exception as exc:
-                    logger.debug(f"Fast video info extraction skipped/timed out: {exc}")
-                    oembed = downloader.fetch_youtube_oembed(url) if hasattr(downloader, "fetch_youtube_oembed") else None
-                    if isinstance(oembed, dict) and oembed.get("title"):
-                        title = str(oembed["title"])
-                    else:
-                        title = "YouTube Video"
-                    dur_str = "Unknown"
+                meta_cached = None
+                if isinstance(video_id, str) and video_id:
+                    try:
+                        maybe_meta = await cache_manager.get_metadata_cache(video_id)
+                        if isinstance(maybe_meta, dict) and maybe_meta.get("title"):
+                            meta_cached = maybe_meta
+                    except Exception:
+                        pass
+
+                if meta_cached:
+                    if meta_cached.get("is_live"):
+                        await update_status_message(
+                            status_msg, format_download_error("LIVE_STREAM_UNSUPPORTED", platform=platform)
+                        )
+                        return
+                    title = str(meta_cached["title"])
+                    duration = int(meta_cached.get("duration") or 0)
+                else:
+                    try:
+                        async with _bounded_semaphore(_get_metadata_semaphore(), timeout=8.0):
+                            info = await asyncio.wait_for(
+                                asyncio.to_thread(downloader.get_video_info, url),
+                                timeout=18.0,
+                            )
+                        if isinstance(info, dict) and info.get("is_live"):
+                            await update_status_message(
+                                status_msg, format_download_error("LIVE_STREAM_UNSUPPORTED", platform=platform)
+                            )
+                            return
+                        title = info.get("title", default_title)
+                        duration = int(info.get("duration") or 0)
+                        if isinstance(video_id, str) and video_id and isinstance(info, dict):
+                            try:
+                                await cache_manager.set_metadata_cache(
+                                    video_id,
+                                    {
+                                        "title": title,
+                                        "duration": duration,
+                                        "is_live": bool(info.get("is_live", False)),
+                                    },
+                                    ttl_sec=1800 if duration > 0 else 120,
+                                )
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        gallery_probe: Dict[str, Any] = {}
+                        if should_try_gallery_fallback(platform, exc):
+                            delivered = await _try_gallery_fallback_and_deliver(
+                                url=url,
+                                platform=platform,
+                                chat_id=chat_id,
+                                bot=context.bot,
+                                status_msg=status_msg,
+                                reply_to=reply_to,
+                                video_id=video_id,
+                                allow_single_video=False,
+                                probe_meta=gallery_probe,
+                            )
+                            if delivered:
+                                return
+
+                        logger.debug(f"Fast media info extraction skipped/timed out: {exc}")
+                        oembed = (
+                            downloader.fetch_youtube_oembed(url)
+                            if platform == "youtube" and hasattr(downloader, "fetch_youtube_oembed")
+                            else None
+                        )
+                        if isinstance(oembed, dict) and oembed.get("title"):
+                            title = str(oembed["title"])
+                        else:
+                            title = default_title
+                        duration = int(gallery_probe.get("duration") or 0)
 
             safe_title = escape_markdown(title, version=1)
-            text = (
-                f"🎬 *{safe_title}*\n"
-                f"⏱ Duration: `{dur_str}`\n\n"
-                f"*Choose your download format:*"
+            duration_line = (
+                f"⏱ Duration: `{duration // 60}:{duration % 60:02d}`\n"
+                if duration > 0
+                else ""
             )
             media_id = video_id or url
+            if isinstance(media_id, str) and len(media_id.encode("utf-8")) > 52:
+                media_id = f"m_{hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]}"
+                await store_pending_media_url(media_id, url)
+            if prompt_kind == "smart_yt":
+                prompt_footer = "*Download as Audio or Video?*"
+                picker_markup = build_smart_youtube_picker_keyboard(
+                    media_id,
+                    default_audio=default_audio_fmt,
+                    default_video=default_vid_fmt,
+                )
+            else:
+                prompt_footer = "*Choose your download format:*"
+                picker_markup = build_format_picker_keyboard(
+                    media_id,
+                    is_playlist=False,
+                    single_video_quality=(not supports_resolution_selection(platform)),
+                )
+            text = (
+                f"🎬 *{safe_title}*\n"
+                f"{duration_line}\n"
+                f"{prompt_footer}"
+            )
             await update_or_reply_status(
                 status_msg,
                 text,
-                reply_markup=build_format_picker_keyboard(media_id, is_playlist=False),
+                reply_markup=picker_markup,
                 chat_id=chat_id,
                 bot=context.bot,
             )
@@ -720,24 +1122,26 @@ async def handle_single_track(
         elif mode == "always_audio":
             audio_format = default_audio_fmt
         elif mode == "always_video":
-            audio_format = default_vid_fmt
+            audio_format = "mp4_hd" if not supports_resolution_selection(platform) else default_vid_fmt
         else:
-            # Smart Auto: Shorts -> default video quality, others -> default audio quality
-            if "/shorts/" in url.lower():
-                audio_format = default_vid_fmt
-            else:
+            # Smart Auto: audio-first for music links, video-first for Shorts & social reels
+            if is_audio_first_url(url):
                 audio_format = default_audio_fmt
+            else:
+                audio_format = "mp4_hd" if not supports_resolution_selection(platform) else default_vid_fmt
 
+    single_res_platform = not supports_resolution_selection(platform)
     bitrate = 192 if audio_format == "mp3_192" else (320 if audio_format == "mp3_320" else 0)
     is_video = audio_format.startswith("mp4")
     media_label = "Video" if is_video else "Audio"
-    fmt_tag = audio_format.replace("mp4_", "").replace("mp3_", "").upper()
+    fmt_tag = "HD" if audio_format == "mp4_hd" else audio_format.replace("mp4_", "").replace("mp3_", "").upper()
     switch_kb = (
         build_delivery_switch_keyboard(
             video_id=video_id,
             current_format=audio_format,
             default_audio=default_audio_fmt,
             default_video=default_vid_fmt,
+            single_video_quality=single_res_platform,
         )
         if video_id
         else None
@@ -752,8 +1156,6 @@ async def handle_single_track(
             if cached and cached.get("file_id"):
                 logger.info(f"Delivering cached {media_label} ({fmt_tag}) for video ID {video_id}")
                 metrics.increment("downloads_cached")
-                await update_status_message(status_msg, f"⚡ *Found in cache! Delivering {media_label} ({fmt_tag})...*")
-                await send_upload_action(context, chat_id, is_video=is_video)
                 await deliver_cached_media(
                     bot=context.bot,
                     chat_id=chat_id,
@@ -764,6 +1166,19 @@ async def handle_single_track(
                 )
                 await safe_delete_message(status_msg)
                 return
+            if not requested_format and is_gallery_capable_platform(platform):
+                cached_img = await cache_manager.get(video_id, "img_single")
+                if cached_img and cached_img.get("file_id"):
+                    metrics.increment("downloads_cached")
+                    await deliver_cached_media(
+                        bot=context.bot,
+                        chat_id=chat_id,
+                        cached=cached_img,
+                        format_id="img_single",
+                        reply_to_message_id=reply_to,
+                    )
+                    await safe_delete_message(status_msg)
+                    return
         except Exception as exc:
             logger.warning(f"Failed to send cached media: {exc}. Proceeding to fresh download.")
 
@@ -773,7 +1188,29 @@ async def handle_single_track(
         redis_pool = context.application.bot_data.get("arq_pool") if context and context.application else None
         if redis_pool:
             try:
-                await update_status_message(status_msg, f"⏳ *Queued in worker pool ({media_label} {fmt_tag})...*")
+                q_depth: Optional[int] = None
+                try:
+                    raw_depth = await redis_pool.zcard("arq:queue")
+                    if isinstance(raw_depth, int) and not isinstance(raw_depth, bool):
+                        q_depth = raw_depth
+                except Exception:
+                    pass
+
+                max_depth = getattr(config, "max_queue_depth", 3000)
+                if q_depth is not None and q_depth >= max_depth:
+                    metrics.increment("queue_shed_count")
+                    await update_status_message(
+                        status_msg,
+                        f"⏳ *High Traffic Right Now*\n\n"
+                        f"Download queue has reached capacity (`{q_depth}` pending jobs). "
+                        f"Please retry in ~60 seconds (cached tracks still deliver instantly).",
+                    )
+                    return
+
+                rank_suffix = f" (#{q_depth + 1})" if q_depth is not None and q_depth > 0 else ""
+                await update_status_message(
+                    status_msg, f"⏳ *Queued in worker pool ({media_label} {fmt_tag}){rank_suffix}...*"
+                )
                 await redis_pool.enqueue_job(
                     "process_download_job",
                     {
@@ -838,10 +1275,24 @@ async def handle_single_track(
                     downloader.download_audio, url, None, audio_format, bitrate
                 )
             except Exception as exc:
+                if should_try_gallery_fallback(platform, exc):
+                    delivered = await _try_gallery_fallback_and_deliver(
+                        url=url,
+                        platform=platform,
+                        chat_id=chat_id,
+                        bot=context.bot,
+                        status_msg=status_msg,
+                        reply_to=reply_to,
+                        video_id=video_id,
+                        allow_single_video=is_video,
+                    )
+                    if delivered:
+                        return
+
                 logger.error(f"Download error for {url}: {exc}")
                 metrics.increment("downloads_failed")
                 await update_status_message(
-                    status_msg, format_download_error(exc)
+                    status_msg, format_download_error(exc, platform=platform)
                 )
                 return
 
@@ -851,6 +1302,9 @@ async def handle_single_track(
                 downloader.cleanup_files(
                     track_data.get("file_path"), track_data.get("thumbnail_path")
                 )
+                job_dir = track_data.get("job_dir")
+                if isinstance(job_dir, str) and job_dir:
+                    shutil.rmtree(job_dir, ignore_errors=True)
                 retry_kb = None
                 if is_video and "480" not in audio_format and video_id:
                     retry_kb = InlineKeyboardMarkup([
@@ -870,6 +1324,7 @@ async def handle_single_track(
 
             audio_path = track_data["file_path"]
             thumb_path = track_data.get("thumbnail_path")
+            job_dir = track_data.get("job_dir")
 
             try:
                 await upload_and_cache_media(
@@ -891,6 +1346,8 @@ async def handle_single_track(
                 )
             finally:
                 downloader.cleanup_files(audio_path, thumb_path)
+                if isinstance(job_dir, str) and job_dir:
+                    shutil.rmtree(job_dir, ignore_errors=True)
                 cleanup_orphaned_downloads(config.download_dir)
 
 
@@ -914,7 +1371,13 @@ async def handle_playlist(
         if mode == "ask":
             await update_status_message(status_msg, "🔎 *Extracting playlist metadata...*")
             try:
-                playlist_info = await asyncio.to_thread(downloader.get_playlist_info, url)
+                async with _bounded_semaphore(_get_metadata_semaphore(), timeout=10.0):
+                    playlist_info = await asyncio.to_thread(downloader.get_playlist_info, url)
+            except asyncio.TimeoutError:
+                await update_status_message(
+                    status_msg, "⏳ *Metadata queue is busy right now.*\nPlease try your playlist again in a moment."
+                )
+                return
             except Exception as exc:
                 logger.error(f"Failed to extract playlist info for {url}: {exc}")
                 await update_status_message(
@@ -966,7 +1429,14 @@ async def handle_playlist(
     await update_status_message(status_msg, "🔎 *Extracting playlist metadata...*")
 
     try:
-        playlist_info = await asyncio.to_thread(downloader.get_playlist_info, url)
+        async with _bounded_semaphore(_get_metadata_semaphore(), timeout=10.0):
+            playlist_info = await asyncio.to_thread(downloader.get_playlist_info, url)
+    except asyncio.TimeoutError:
+        await update_status_message(
+            status_msg, "⏳ *Metadata queue is busy right now.*\nPlease try your playlist again in a moment."
+        )
+        ACTIVE_PLAYLIST_CANCELLATIONS.pop(chat_id, None)
+        return
     except Exception as exc:
         logger.error(f"Failed to extract playlist info for {url}: {exc}")
         await update_status_message(
@@ -1250,6 +1720,12 @@ async def _refresh_settings_message(
         pass
 
 
+VALID_SINGLE_FORMATS = {"mp3_192", "mp3_320", "m4a", "mp4_480", "mp4_720", "mp4_1080", "mp4_hd", "mp3", "mp4"}
+VALID_DOWNLOAD_MODES = {"auto", "ask", "always_audio", "always_video"}
+VALID_AUDIO_SETTINGS = {"mp3_192", "mp3_320", "m4a"}
+VALID_VIDEO_SETTINGS = {"mp4_480", "mp4_720", "mp4_1080"}
+
+
 @restricted
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Routes callback queries for search results, format settings, dismissals, and cancellations."""
@@ -1280,16 +1756,22 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             bot=context.bot,
         )
         downloader = AudioDownloader()
-        await handle_single_track(url, update, context, status_msg, downloader)
+        await handle_single_track(url, update, context, status_msg, downloader, from_search=True)
 
     elif data.startswith("fmt:"):
         # Format selection for single track OR 1-tap switch on delivered media: fmt:<format>:<video_id>
         parts = data.split(":", 2)
         if len(parts) == 3:
             chosen_fmt = parts[1]
+            if chosen_fmt not in VALID_SINGLE_FORMATS:
+                await safe_query_answer(query, "Invalid format option.")
+                return
             video_id = parts[2]
-            url = f"https://www.youtube.com/watch?v={video_id}" if not video_id.startswith("http") else video_id
-            fmt_clean = chosen_fmt.replace("mp4_", "").replace("mp3_", "").upper()
+            url = await resolve_pending_media_url(video_id)
+            if not is_safe_public_url(url):
+                await safe_query_answer(query, "Invalid or unsafe media link.")
+                return
+            fmt_clean = "HD" if chosen_fmt == "mp4_hd" else chosen_fmt.replace("mp4_", "").replace("mp3_", "").upper()
             media_kind = "Video" if chosen_fmt.startswith("mp4") else "Audio"
             await safe_query_answer(query, f"Preparing {media_kind} ({fmt_clean})...")
 
@@ -1318,8 +1800,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         parts = data.split(":", 2)
         if len(parts) == 3:
             chosen_fmt = parts[1]
+            if chosen_fmt not in VALID_SINGLE_FORMATS:
+                await safe_query_answer(query, "Invalid playlist format option.")
+                return
             pl_key = parts[2]
             url = await resolve_pending_playlist_url(pl_key)
+            if not is_safe_public_url(url):
+                await safe_query_answer(query, "Invalid or unsafe playlist link.")
+                return
             fmt_clean = chosen_fmt.replace("mp4_", "").replace("mp3_", "").upper()
             media_kind = "Video" if chosen_fmt.startswith("mp4") else "Audio"
             await safe_query_answer(query, f"Preparing {media_kind} ({fmt_clean}) playlist...")
@@ -1340,6 +1828,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         except ValueError:
             await safe_query_answer(query, "Invalid cancellation request.")
             return
+        msg_chat_id = getattr(getattr(query, "message", None), "chat_id", None)
+        if isinstance(msg_chat_id, int) and msg_chat_id != target_chat_id:
+            await safe_query_answer(query, "Unauthorized cancellation request.", show_alert=True)
+            return
         event = ACTIVE_PLAYLIST_CANCELLATIONS.get(target_chat_id)
         if event:
             event.set()
@@ -1350,6 +1842,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     elif data.startswith("set_mode:"):
         chosen_mode = data.split("set_mode:", 1)[1]
+        if chosen_mode not in VALID_DOWNLOAD_MODES:
+            await safe_query_answer(query, "Invalid download mode.")
+            return
         user_id = update.effective_user.id if update.effective_user else 0
         await cache_manager.set_user_setting(user_id, "download_mode", chosen_mode)
         mode, audio_fmt, vid_fmt = await get_user_preferences(user_id)
@@ -1364,6 +1859,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     elif data.startswith("set_aud:"):
         chosen_aud = data.split("set_aud:", 1)[1]
+        if chosen_aud not in VALID_AUDIO_SETTINGS:
+            await safe_query_answer(query, "Invalid audio setting.")
+            return
         user_id = update.effective_user.id if update.effective_user else 0
         await cache_manager.set_user_setting(user_id, "audio_format", chosen_aud)
         mode, audio_fmt, vid_fmt = await get_user_preferences(user_id)
@@ -1372,6 +1870,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     elif data.startswith("set_vid:"):
         chosen_vid = data.split("set_vid:", 1)[1]
+        if chosen_vid not in VALID_VIDEO_SETTINGS:
+            await safe_query_answer(query, "Invalid video quality setting.")
+            return
         user_id = update.effective_user.id if update.effective_user else 0
         await cache_manager.set_user_setting(user_id, "video_quality", chosen_vid)
         mode, audio_fmt, vid_fmt = await get_user_preferences(user_id)
@@ -1380,6 +1881,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     elif data.startswith("set_fmt:"):
         chosen_fmt = data.split("set_fmt:", 1)[1]
+        if chosen_fmt not in (VALID_AUDIO_SETTINGS | VALID_VIDEO_SETTINGS | {"mp4"}):
+            await safe_query_answer(query, "Invalid format setting.")
+            return
         user_id = update.effective_user.id if update.effective_user else 0
         if chosen_fmt.startswith("mp4"):
             await cache_manager.set_user_setting(user_id, "video_quality", chosen_fmt)
@@ -1438,29 +1942,50 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
 @restricted
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Inspects text messages for YouTube URLs or triggers YouTube search."""
+    """Inspects text messages for supported social/media URLs or triggers YouTube search."""
     if not update.effective_message or not update.effective_message.text:
         return
 
     text = update.effective_message.text.strip()
-    match = YOUTUBE_URL_REGEX.search(text)
+    url = extract_supported_url(text)
+    if not url:
+        yt_match = YOUTUBE_URL_REGEX.search(text)
+        url = yt_match.group(1) if yt_match else None
 
-    if not match:
+    if not url:
         # Fallback to direct search if text has sufficient length
         if len(text) >= 2:
             await execute_search(text, update, context)
         else:
             await update.effective_message.reply_text(
-                "Please send a valid YouTube video/playlist link, or type a song name to search. "
-                "Type /help for instructions.",
+                "Please send a valid YouTube, TikTok, Instagram, Facebook, or X link, "
+                "or type a song name to search. Type /help for instructions.",
                 parse_mode="Markdown",
             )
         return
 
-    url = match.group(1)
+    if is_shortlink_url(url):
+        try:
+            url = await resolve_and_validate_redirect(url)
+        except ValueError:
+            await update.effective_message.reply_text(
+                "🛡 *Blocked Unsafe Redirect*\n\nThe shortened link points to a restricted destination.",
+                parse_mode="Markdown",
+            )
+            return
+
+    if is_unsupported_facebook_story_url(url):
+        await send_with_retry(
+            update.effective_message.reply_text,
+            format_download_error("FACEBOOK_STORY_UNSUPPORTED", platform="facebook"),
+            parse_mode="Markdown",
+        )
+        return
+
+    platform_name = get_platform_display_name(detect_platform(url))
     status_msg = await send_with_retry(
         update.effective_message.reply_text,
-        "🔎 *Analyzing YouTube link...*",
+        f"🔎 *Analyzing {platform_name} link...*",
         parse_mode="Markdown",
     )
 
@@ -1496,25 +2021,25 @@ async def global_error_handler(
 
 ONBOARDING_DESCRIPTION = (
     "🎵 Welcome to TubeTapper! 🎧\n\n"
-    "Your instant high-quality music companion on Telegram.\n\n"
-    "✨ What you can do:\n"
-    "• 🔍 In-Chat Search: Just type any song or artist name (e.g. 'Queen Bohemian Rhapsody')\n"
-    "• 🔗 Direct Links: Paste any YouTube video, playlist, or mix URL\n"
-    "• ⚡ Studio Audio: Clean metadata & HD square album art\n"
-    "• ⚙️ Audio Quality: Choose 192k, 320k MP3, or source-quality Native M4A\n\n"
-    "Tap 'Start' below to begin downloading music!"
+    "Send any link from YouTube, TikTok, Instagram, Facebook, X, Reddit, or SoundCloud, "
+    "or type a song name to search — downloads start automatically right away!\n\n"
+    "✨ Smart by default:\n"
+    "• 🎬 Reels, Shorts & social clips save instantly in HD Video\n"
+    "• 🎧 Music links save directly in studio MP3/M4A with cover art\n"
+    "• ⚙️ Use Settings → Ask Every Time whenever you want custom quality choices\n\n"
+    "Tap 'Start' below to begin!"
 )
 
 SHORT_DESCRIPTION = (
-    "Instant YouTube Music Downloader. Send song names or links to get studio audio with album art!"
+    "Download videos, reels, carousels & studio audio from YouTube, TikTok, Instagram, Facebook & X!"
 )
 
 BOT_COMMANDS = [
-    BotCommand("start", "Start the bot & see welcome guide"),
+    BotCommand("start", "Start the bot & see supported platforms"),
     BotCommand("search", "Search for songs by title or artist"),
-    BotCommand("settings", "Choose audio format & quality (MP3/M4A)"),
+    BotCommand("settings", "Choose download mode, audio & video quality"),
     BotCommand("status", "Check bot health, cache & queue stats"),
-    BotCommand("help", "View full instructions & tips"),
+    BotCommand("help", "View full instructions & limits"),
 ]
 
 
@@ -1618,6 +2143,16 @@ def create_bot_app(token: Optional[str] = None) -> Application:
         .post_init(on_startup)
         .post_shutdown(on_shutdown)
     )
+    if AIORateLimiter is not None:
+        builder = builder.rate_limiter(
+            AIORateLimiter(
+                overall_max_rate=28,
+                overall_time_period=1,
+                group_max_rate=18,
+                group_time_period=60,
+                max_retries=4,
+            )
+        )
 
     # If configured with local Telegram Bot API server, unlock 2GB uploads and LAN zero-copy transfer
     if config.telegram_api_server_url:

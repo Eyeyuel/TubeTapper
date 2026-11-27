@@ -2,8 +2,12 @@
 
 import asyncio
 import json
+import math
+import os
+import shutil
 import subprocess
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlparse
@@ -11,12 +15,180 @@ from urllib.parse import parse_qs, urlparse
 import yt_dlp
 
 from config import AppConfig, config as global_config
-from helpers.artwork import embed_metadata_and_artwork_to_mp3, resolve_album_art
+from helpers.antibot import (
+    build_youtube_extractor_args,
+    cookie_pool,
+    domain_guard,
+    get_impersonate_target,
+    get_impersonate_targets,
+    is_bot_or_rate_limit_error,
+    resolve_cookies_for_platform,
+    should_retry_with_next_proxy,
+)
+from helpers.artwork import (
+    embed_metadata_and_artwork_to_m4a,
+    embed_metadata_and_artwork_to_mp3,
+    resolve_album_art,
+)
+from helpers.gallery import download_gallery_media_sync, should_try_gallery_fallback
 from helpers.logger import setup_logger
+from helpers.metrics import metrics
+from helpers.platforms import (
+    compute_media_key,
+    detect_platform,
+    get_platform_display_name,
+    is_gallery_capable_platform,
+    is_music_platform,
+    is_safe_public_url,
+    is_unsupported_facebook_story_url,
+    normalize_facebook_host,
+    supports_resolution_selection,
+)
 from helpers.proxy_manager import proxy_manager
 from helpers.title_cleaner import clean_music_title, parse_title_and_artist
 
 logger = setup_logger("downloader")
+
+
+def _coerce_duration_seconds(raw_duration: Any) -> int:
+    """Converts numeric or string duration seconds to a non-negative integer, rounding sub-second clips to 1."""
+    if raw_duration is None or isinstance(raw_duration, bool):
+        return 0
+    try:
+        val = float(raw_duration)
+    except (TypeError, ValueError):
+        return 0
+    if val <= 0 or math.isnan(val) or math.isinf(val):
+        return 0
+    return max(1, round(val))
+
+
+def probe_media_duration(
+    target: str,
+    timeout: float = 3.0,
+    http_headers: Optional[Dict[str, str]] = None,
+) -> int:
+    """Reads container duration via ffprobe from a local file path or a direct HTTP media stream."""
+    if not target:
+        return 0
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return 0
+
+    is_remote = target.startswith(("http://", "https://"))
+    if is_remote and not is_safe_public_url(target):
+        return 0
+
+    cmd: List[str] = [ffprobe_bin, "-v", "error"]
+    if is_remote:
+        cmd.extend(["-rw_timeout", str(int(max(1.0, timeout) * 1_000_000))])
+        if isinstance(http_headers, dict):
+            header_lines = [
+                f"{k}: {v}"
+                for k, v in http_headers.items()
+                if isinstance(k, str)
+                and isinstance(v, str)
+                and k.lower() in ("referer", "user-agent")
+                and "\r" not in k and "\n" not in k
+                and "\r" not in v and "\n" not in v
+            ]
+            if header_lines:
+                cmd.extend(["-headers", "\r\n".join(header_lines) + "\r\n"])
+    cmd.extend([
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        target,
+    ])
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return _coerce_duration_seconds(proc.stdout.strip().splitlines()[0])
+    except Exception as exc:
+        logger.debug(f"ffprobe duration probe skipped for {target[:80]}: {exc}")
+    return 0
+
+
+def _extract_duration_from_info(info: Dict[str, Any]) -> int:
+    """Extracts duration from top-level yt-dlp metadata or any nested format entry."""
+    dur = _coerce_duration_seconds(info.get("duration"))
+    if dur > 0:
+        return dur
+    formats = info.get("formats")
+    if isinstance(formats, list):
+        for fmt in formats:
+            if isinstance(fmt, dict):
+                cand = _coerce_duration_seconds(fmt.get("duration"))
+                if cand > 0:
+                    return cand
+    return 0
+
+
+def _select_direct_stream_probe_url(info: Dict[str, Any]) -> Optional[str]:
+    """Selects a fast-to-probe direct HTTP media stream URL (preferring MP4 over manifests)."""
+    formats = info.get("formats")
+    if not isinstance(formats, list):
+        direct_url = info.get("url")
+        if isinstance(direct_url, str) and direct_url.startswith(("http://", "https://")):
+            return direct_url
+        return None
+
+    fallback_url: Optional[str] = None
+    for fmt in reversed(formats):
+        if not isinstance(fmt, dict):
+            continue
+        f_url = fmt.get("url")
+        if not isinstance(f_url, str) or not f_url.startswith(("http://", "https://")):
+            continue
+        lower_url = f_url.split("?", 1)[0].lower()
+        ext = str(fmt.get("ext") or "").lower()
+        if lower_url.endswith((".m3u8", ".mpd")) or ext in ("m3u8", "mpd"):
+            continue
+        if ext in ("mp4", "m4a", "mov") or lower_url.endswith((".mp4", ".m4a", ".mov")):
+            return f_url
+        if fallback_url is None:
+            fallback_url = f_url
+    return fallback_url
+
+
+def _unwrap_info_entries(info: Dict[str, Any]) -> Dict[str, Any]:
+    """Merges missing metadata from carousel/playlist entry wrappers returned by social extractors."""
+    entries = info.get("entries")
+    if not isinstance(entries, list):
+        return info
+    valid_entries = [e for e in entries if isinstance(e, dict)]
+    if not valid_entries:
+        return info
+
+    # Pick first entry with video formats/duration if carousel has multiple items
+    chosen = next(
+        (e for e in valid_entries if e.get("duration") or e.get("formats")),
+        valid_entries[0],
+    )
+    if len(valid_entries) == 1:
+        merged = dict(info)
+        for key, val in chosen.items():
+            if val is not None and not merged.get(key):
+                merged[key] = val
+        if chosen.get("duration") and not merged.get("duration"):
+            merged["duration"] = chosen["duration"]
+        if chosen.get("formats") and not merged.get("formats"):
+            merged["formats"] = chosen["formats"]
+        return merged
+
+    merged = dict(info)
+    for key in ("duration", "thumbnail", "thumbnails", "formats", "http_headers"):
+        if not merged.get(key) and chosen.get(key) is not None:
+            merged[key] = chosen[key]
+    return merged
 
 
 class AudioDownloader:
@@ -57,17 +229,24 @@ class AudioDownloader:
             return url, False, None
 
     def is_playlist(self, url: str) -> bool:
-        """Accurately detects if a URL is a YouTube playlist or Radio Mix."""
+        """Detects playlists across YouTube (playlists/mixes), SoundCloud (/sets/), and Bandcamp (/album/)."""
         if not url:
             return False
         try:
             parsed = urlparse(url)
             netloc = parsed.netloc.lower()
+            path_lower = parsed.path.lower()
+
+            if "soundcloud.com" in netloc and "/sets/" in path_lower:
+                return True
+            if "bandcamp.com" in netloc and "/album/" in path_lower:
+                return True
+
             if "youtube.com" not in netloc and "youtu.be" not in netloc:
                 return False
 
             # Explicit /playlist endpoint
-            if "/playlist" in parsed.path:
+            if "/playlist" in path_lower:
                 return True
 
             # Check query parameters for playlist or radio mix (list=)
@@ -101,35 +280,151 @@ class AudioDownloader:
             logger.debug(f"Error extracting video ID: {exc}")
         return None
 
-    def _apply_network_options(self, opts: Dict[str, Any], is_video: bool = False) -> Dict[str, Any]:
-        """Injects cookies file, rotating proxy settings, and anti-bot mobile player clients."""
-        # 1. Automatic cookie discovery
-        if self.config.youtube_cookies_file and Path(self.config.youtube_cookies_file).exists():
-            opts["cookiefile"] = str(self.config.youtube_cookies_file)
-        elif Path("/app/cookies.txt").exists():
-            opts["cookiefile"] = "/app/cookies.txt"
-        elif Path("cookies.txt").exists():
-            opts["cookiefile"] = "cookies.txt"
+    def get_media_cache_key(self, url: str) -> Optional[str]:
+        """Returns YouTube video_id when available, else a deterministic compact hash key."""
+        return compute_media_key(url, youtube_video_id=self.extract_video_id(url))
+
+    def _apply_network_options(
+        self,
+        opts: Dict[str, Any],
+        is_video: bool = False,
+        platform: str = "youtube",
+        proxy_override: Optional[str] = None,
+        cookie_override: Optional[str] = None,
+        impersonate_override: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Injects per-platform cookies, rotating proxies, TLS impersonation, and adaptive clients."""
+        # 1. Per-platform cookie discovery (prevents cross-platform cookie conflicts)
+        cookie_path = cookie_override or resolve_cookies_for_platform(platform, self.config)
+        if cookie_path:
+            opts["cookiefile"] = cookie_path
 
         # 2. Proxy configuration
-        active_proxy = proxy_manager.get_proxy() or self.config.youtube_proxy
+        active_proxy = proxy_override or proxy_manager.get_proxy() or self.config.youtube_proxy
         if active_proxy:
             opts["proxy"] = str(active_proxy)
 
-        # 3. Bypass YouTube bot verification / 429 sign-in via adaptive player clients
-        extractor_args = opts.setdefault("extractor_args", {})
-        youtube_args = extractor_args.setdefault("youtube", {})
-        if "player_client" not in youtube_args:
-            if is_video:
-                youtube_args["player_client"] = ["android", "web", "ios"]
-            else:
-                youtube_args["player_client"] = ["android", "ios"]
+        # 3. Platform-specific anti-bot configuration
+        if platform == "youtube":
+            extractor_args = opts.setdefault("extractor_args", {})
+            youtube_args = extractor_args.setdefault("youtube", {})
+            if "player_client" not in youtube_args:
+                built_yt_args = build_youtube_extractor_args(
+                    has_cookies=bool(opts.get("cookiefile")),
+                    is_video=is_video,
+                    po_token=getattr(self.config, "youtube_po_token", None),
+                )
+                youtube_args.update(built_yt_args)
+        else:
+            # Enable curl_cffi TLS fingerprint impersonation for social platforms
+            if "impersonate" not in opts:
+                target = impersonate_override or get_impersonate_target(platform)
+                if target is not None:
+                    opts["impersonate"] = target
 
         # 4. Explicitly register Node.js runtime for challenge solving & CDN handshakes
         if "js_runtimes" not in opts:
             opts["js_runtimes"] = {"node": {}}
 
         return opts
+
+    def _extract_with_resilience(
+        self,
+        url: str,
+        base_opts: Dict[str, Any],
+        download: bool = False,
+        is_video: bool = False,
+        platform: Optional[str] = None,
+        youtube_metadata_fast: bool = False,
+    ) -> Dict[str, Any]:
+        """Runs yt-dlp extraction with bounded pacing, proxy/cookie rotation, and TLS fallbacks."""
+        resolved_platform = platform or detect_platform(url)
+        if resolved_platform == "facebook":
+            if is_unsupported_facebook_story_url(url):
+                raise ValueError("FACEBOOK_STORY_UNSUPPORTED")
+            url = normalize_facebook_host(url)
+        has_pool = proxy_manager.total_proxies > 1
+        min_interval = getattr(self.config, "domain_min_interval_sec", 1.2)
+        domain_guard.wait_for_slot(
+            resolved_platform,
+            min_interval_sec=min_interval,
+            has_proxy_pool=has_pool,
+        )
+
+        proxy_attempts = min(3, proxy_manager.total_proxies) if proxy_manager.is_active else 1
+        cookie_count = cookie_pool.total_cookies(resolved_platform, self.config)
+        cookie_attempts = min(3, cookie_count) if cookie_count > 1 else 1
+        impersonate_targets = get_impersonate_targets(resolved_platform) if resolved_platform != "youtube" else []
+        tls_attempts = min(3, len(impersonate_targets)) if impersonate_targets else 1
+
+        max_attempts = max(proxy_attempts, cookie_attempts, tls_attempts)
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(max_attempts):
+            active_proxy = proxy_manager.get_proxy() or self.config.youtube_proxy
+            active_cookie = cookie_pool.get_cookie(resolved_platform, self.config)
+            active_impersonate = (
+                impersonate_targets[attempt % len(impersonate_targets)]
+                if impersonate_targets
+                else None
+            )
+
+            opts = dict(base_opts)
+            opts = self._apply_network_options(
+                opts,
+                is_video=is_video,
+                platform=resolved_platform,
+                proxy_override=active_proxy,
+                cookie_override=active_cookie,
+                impersonate_override=active_impersonate,
+            )
+            if youtube_metadata_fast and resolved_platform == "youtube" and not opts.get("cookiefile"):
+                extractor_args = opts.setdefault("extractor_args", {})
+                youtube_args = extractor_args.setdefault("youtube", {})
+                youtube_args["player_client"] = ["android"]
+
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=download)
+                if active_proxy:
+                    proxy_manager.report_success(active_proxy)
+                if active_cookie:
+                    cookie_pool.report_success(resolved_platform, active_cookie)
+                domain_guard.record_success(resolved_platform)
+                if download:
+                    metrics.increment(f"downloads_platform_{resolved_platform}")
+                return info
+            except Exception as exc:
+                last_exc = exc
+                err_lower = str(exc).lower()
+                is_tls_or_cf = ("403" in err_lower or "cloudflare" in err_lower) and resolved_platform != "youtube"
+
+                retried = False
+                if active_proxy and should_retry_with_next_proxy(exc):
+                    proxy_manager.report_failure(active_proxy)
+                    if attempt < max_attempts - 1:
+                        retried = True
+                if active_cookie and is_bot_or_rate_limit_error(exc):
+                    cookie_pool.report_failure(resolved_platform, active_cookie)
+                    if attempt < max_attempts - 1 and cookie_count > 1:
+                        retried = True
+                if is_tls_or_cf and len(impersonate_targets) > 1 and attempt < len(impersonate_targets) - 1:
+                    retried = True
+
+                if retried:
+                    logger.warning(
+                        f"Retrying {resolved_platform} extraction "
+                        f"(attempt {attempt + 2}/{max_attempts}) after error: {exc}"
+                    )
+                    continue
+
+                if is_bot_or_rate_limit_error(exc):
+                    domain_guard.record_block(resolved_platform)
+                raise
+
+        if last_exc:
+            raise last_exc
+        raise ValueError(f"Extraction failed for {url}")
 
     def search_youtube(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
         """Searches YouTube for tracks matching query and returns metadata list."""
@@ -202,97 +497,141 @@ class AudioDownloader:
 
     def get_video_info(self, url: str) -> Dict[str, Any]:
         """Extracts video metadata without downloading the media stream."""
+        platform = detect_platform(url)
         vid_id = self.extract_video_id(url)
         oembed_data = None
-        if vid_id:
+        if vid_id and platform == "youtube":
             # Sub-second title & artist retrieval via public unthrottled endpoint
             oembed_data = self.fetch_youtube_oembed(url)
 
-        ydl_opts = {
+        gallery_capable = platform != "youtube" and is_gallery_capable_platform(platform)
+        base_opts = {
             "skip_download": True,
             "extract_flat": True,
             "quiet": True,
             "no_warnings": True,
-            "noplaylist": True,
+            "noplaylist": not gallery_capable,
         }
-        ydl_opts = self._apply_network_options(ydl_opts)
-        extractor_args = ydl_opts.setdefault("extractor_args", {})
-        youtube_args = extractor_args.setdefault("youtube", {})
-        # Target single lightweight client for metadata to eliminate multi-client delay
-        youtube_args["player_client"] = ["android"]
+        if gallery_capable:
+            base_opts["ignore_no_formats_error"] = True
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            try:
-                info = ydl.extract_info(url, download=False)
-            except Exception as e:
-                logger.warning(f"Failed to extract info via yt-dlp for {url}: {e}")
-                if oembed_data:
-                    raw_title = oembed_data.get("title", "YouTube Video")
-                    raw_artist = oembed_data.get("author_name", "Unknown Artist")
-                    display_title, artist, song_name = parse_title_and_artist(raw_title, raw_artist)
-                    return {
-                        "id": vid_id or "",
-                        "title": display_title,
-                        "song_name": song_name,
-                        "artist": artist,
-                        "duration": 0,
-                        "thumbnail_url": oembed_data.get("thumbnail_url"),
-                        "webpage_url": url,
-                        "is_live": False,
-                        "filesize_approx": 0,
-                    }
-                raise
-
-            if not info:
-                if oembed_data:
-                    raw_title = oembed_data.get("title", "YouTube Video")
-                    raw_artist = oembed_data.get("author_name", "Unknown Artist")
-                    display_title, artist, song_name = parse_title_and_artist(raw_title, raw_artist)
-                    return {
-                        "id": vid_id or "",
-                        "title": display_title,
-                        "song_name": song_name,
-                        "artist": artist,
-                        "duration": 0,
-                        "thumbnail_url": oembed_data.get("thumbnail_url"),
-                        "webpage_url": url,
-                        "is_live": False,
-                        "filesize_approx": 0,
-                    }
-                raise ValueError(f"No metadata returned for {url}")
-
-            raw_title = info.get("title") or (oembed_data.get("title") if oembed_data else "Unknown Title")
-            raw_artist = (
-                info.get("artist")
-                or info.get("creator")
-                or info.get("uploader")
-                or (oembed_data.get("author_name") if oembed_data else None)
-                or "Unknown Artist"
+        try:
+            info = self._extract_with_resilience(
+                url,
+                base_opts=base_opts,
+                download=False,
+                is_video=False,
+                platform=platform,
+                youtube_metadata_fast=(platform == "youtube"),
             )
-            display_title, artist, song_name = parse_title_and_artist(
-                raw_title, raw_artist
-            )
+        except Exception as e:
+            logger.warning(f"Failed to extract info via yt-dlp for {url}: {e}")
+            if oembed_data:
+                raw_title = oembed_data.get("title", "YouTube Video")
+                raw_artist = oembed_data.get("author_name", "Unknown Artist")
+                display_title, artist, song_name = parse_title_and_artist(raw_title, raw_artist)
+                return {
+                    "id": vid_id or "",
+                    "title": display_title,
+                    "song_name": song_name,
+                    "artist": artist,
+                    "duration": 0,
+                    "thumbnail_url": oembed_data.get("thumbnail_url"),
+                    "webpage_url": url,
+                    "is_live": False,
+                    "filesize_approx": 0,
+                }
+            raise
 
-            duration = int(info.get("duration") or 0)
-            thumbnail_url = info.get("thumbnail") or (oembed_data.get("thumbnail_url") if oembed_data else None)
-            webpage_url = info.get("webpage_url", url)
-            is_live = bool(info.get("is_live", False))
-            filesize_approx = int(info.get("filesize_approx") or info.get("filesize") or 0)
+        if not info:
+            if oembed_data:
+                raw_title = oembed_data.get("title", "YouTube Video")
+                raw_artist = oembed_data.get("author_name", "Unknown Artist")
+                display_title, artist, song_name = parse_title_and_artist(raw_title, raw_artist)
+                return {
+                    "id": vid_id or "",
+                    "title": display_title,
+                    "song_name": song_name,
+                    "artist": artist,
+                    "duration": 0,
+                    "thumbnail_url": oembed_data.get("thumbnail_url"),
+                    "webpage_url": url,
+                    "is_live": False,
+                    "filesize_approx": 0,
+                }
+            raise ValueError(f"No metadata returned for {url}")
 
-            return {
-                "id": info.get("id", vid_id or ""),
-                "title": display_title,
-                "song_name": song_name,
-                "artist": artist,
-                "duration": duration,
-                "thumbnail_url": thumbnail_url,
-                "webpage_url": webpage_url,
-                "is_live": is_live,
-                "filesize_approx": filesize_approx,
-            }
+        if gallery_capable:
+            raw_entries = info.get("entries")
+            if isinstance(raw_entries, list):
+                valid_entries = [e for e in raw_entries if isinstance(e, dict)]
+                if len(valid_entries) > 1:
+                    raise ValueError("MULTI_ITEM_CAROUSEL")
+
+        info = _unwrap_info_entries(info)
+
+        if gallery_capable:
+            has_formats = bool(info.get("formats"))
+            has_thumbs = bool(info.get("thumbnails") or info.get("thumbnail"))
+            has_dur = _extract_duration_from_info(info) > 0
+            if not has_formats and not has_dur and has_thumbs:
+                raise ValueError("This post contains only images")
+
+        default_title = (
+            "Instagram Reel"
+            if (platform == "instagram" and "/reel" in url.lower())
+            else f"{get_platform_display_name(platform)} Media"
+        )
+        raw_title = info.get("title") or (oembed_data.get("title") if oembed_data else default_title)
+        raw_artist = (
+            info.get("artist")
+            or info.get("creator")
+            or info.get("uploader")
+            or (oembed_data.get("author_name") if oembed_data else None)
+            or "Unknown Artist"
+        )
+        display_title, artist, song_name = parse_title_and_artist(
+            raw_title, raw_artist
+        )
+
+        is_live = bool(info.get("is_live", False))
+        duration = _extract_duration_from_info(info)
+        if duration == 0 and not is_live and platform != "youtube":
+            stream_url = _select_direct_stream_probe_url(info)
+            if stream_url:
+                duration = probe_media_duration(
+                    stream_url,
+                    timeout=3.0,
+                    http_headers=info.get("http_headers"),
+                )
+
+        thumbnail_url = info.get("thumbnail")
+        if not thumbnail_url and isinstance(info.get("thumbnails"), list):
+            for thumb in reversed(info["thumbnails"]):
+                if isinstance(thumb, dict) and thumb.get("url"):
+                    thumbnail_url = thumb["url"]
+                    break
+        if not thumbnail_url and oembed_data:
+            thumbnail_url = oembed_data.get("thumbnail_url")
+
+        webpage_url = info.get("webpage_url", url)
+        filesize_approx = int(info.get("filesize_approx") or info.get("filesize") or 0)
+
+        return {
+            "id": info.get("id", vid_id or ""),
+            "title": display_title,
+            "song_name": song_name,
+            "artist": artist,
+            "duration": duration,
+            "thumbnail_url": thumbnail_url,
+            "webpage_url": webpage_url,
+            "is_live": is_live,
+            "filesize_approx": filesize_approx,
+        }
 
     def get_playlist_info(self, url: str) -> Dict[str, Any]:
         """Fast extraction of playlist metadata and entry list without downloading media."""
+        platform = detect_platform(url)
         target_url, is_radio, playlist_id = self.normalize_playlist_url(url)
 
         ydl_opts = {
@@ -304,7 +643,7 @@ class AudioDownloader:
         if is_radio:
             ydl_opts["playlist_items"] = f"1-{self.config.max_playlist_tracks}"
 
-        ydl_opts = self._apply_network_options(ydl_opts)
+        ydl_opts = self._apply_network_options(ydl_opts, platform=platform)
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             try:
@@ -329,9 +668,9 @@ class AudioDownloader:
             for entry in raw_entries:
                 if not entry:
                     continue
-                video_id = entry.get("id") or ""
-                video_url = entry.get("url")
-                if not video_url and video_id:
+                video_id = str(entry.get("id") or "")
+                video_url = entry.get("url") or entry.get("webpage_url")
+                if not video_url and video_id and platform == "youtube":
                     video_url = f"https://www.youtube.com/watch?v={video_id}"
 
                 raw_title = entry.get("title", "Unknown Title")
@@ -348,7 +687,7 @@ class AudioDownloader:
 
             return {
                 "id": info.get("id", playlist_id or ""),
-                "title": info.get("title", "YouTube Playlist"),
+                "title": info.get("title", f"{get_platform_display_name(platform)} Playlist"),
                 "total_tracks": len(tracks),
                 "tracks": tracks,
                 "is_radio_mix": is_radio,
@@ -393,6 +732,115 @@ class AudioDownloader:
 
         return None
 
+    def _fallback_gallery_single_video(
+        self,
+        url: str,
+        platform: str,
+        target_dir: Path,
+        target_ext: str,
+        chosen_bitrate: int,
+        original_exc: Exception,
+    ) -> Dict[str, Any]:
+        """Extracts a single social video via gallery-dl and remuxes/transcodes to MP4, MP3, or M4A."""
+        gallery_src = target_dir / "gallery_src"
+        try:
+            try:
+                gallery_res = download_gallery_media_sync(
+                    url=url,
+                    output_dir=gallery_src,
+                    cookies_file=resolve_cookies_for_platform(platform, self.config),
+                    proxy=proxy_manager.get_proxy() or self.config.youtube_proxy,
+                    max_items=20,
+                    max_file_size_mb=self.config.max_file_size_mb,
+                )
+            except Exception as sync_exc:
+                logger.debug(f"Single-video gallery-dl fallback skipped ({sync_exc}); propagating trigger")
+                raise original_exc from sync_exc
+            media_paths = gallery_res.get("media_paths") or []
+            images = gallery_res.get("images") or []
+            videos = gallery_res.get("videos") or []
+
+            if len(media_paths) > 1 or (images and not videos):
+                raise ValueError("MULTI_ITEM_CAROUSEL") if len(media_paths) > 1 else original_exc
+            if len(videos) != 1 or images:
+                raise original_exc
+
+            src_video = Path(videos[0])
+            vid_key = compute_media_key(url) or uuid.uuid4().hex[:12]
+            dest_file = target_dir / f"{vid_key}.{target_ext}"
+            ffmpeg_bin = shutil.which("ffmpeg")
+
+            # Extract a preview thumbnail frame before moving/transcoding
+            thumb_out = target_dir / f"{vid_key}.jpg"
+            if ffmpeg_bin:
+                subprocess.run(
+                    [ffmpeg_bin, "-y", "-ss", "00:00:00.200", "-i", str(src_video), "-frames:v", "1", "-q:v", "3", str(thumb_out)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=15,
+                )
+
+            if target_ext == "mp4":
+                remuxed = False
+                if ffmpeg_bin:
+                    res = subprocess.run(
+                        [ffmpeg_bin, "-y", "-i", str(src_video), "-c", "copy", "-movflags", "+faststart", str(dest_file)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                        timeout=60,
+                    )
+                    remuxed = res.returncode == 0 and dest_file.exists() and dest_file.stat().st_size > 0
+                if not remuxed:
+                    shutil.move(str(src_video), str(dest_file))
+            elif target_ext == "mp3":
+                if not ffmpeg_bin:
+                    raise RuntimeError("ffmpeg required to convert extracted social video to MP3")
+                res = subprocess.run(
+                    [ffmpeg_bin, "-y", "-i", str(src_video), "-vn", "-acodec", "libmp3lame", "-b:a", f"{chosen_bitrate}k", str(dest_file)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=90,
+                )
+                if res.returncode != 0 or not dest_file.exists():
+                    raise RuntimeError("Failed to convert extracted social video to MP3")
+            elif target_ext == "m4a":
+                if not ffmpeg_bin:
+                    raise RuntimeError("ffmpeg required to convert extracted social video to M4A")
+                res = subprocess.run(
+                    [ffmpeg_bin, "-y", "-i", str(src_video), "-vn", "-c:a", "copy", str(dest_file)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=60,
+                )
+                if res.returncode != 0 or not dest_file.exists():
+                    res2 = subprocess.run(
+                        [ffmpeg_bin, "-y", "-i", str(src_video), "-vn", "-c:a", "aac", "-b:a", "192k", str(dest_file)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                        timeout=90,
+                    )
+                    if res2.returncode != 0 or not dest_file.exists():
+                        raise RuntimeError("Failed to convert extracted social video to M4A")
+
+            default_title = (
+                "Instagram Reel"
+                if (platform == "instagram" and "/reel" in url.lower())
+                else f"{get_platform_display_name(platform)} Video"
+            )
+            return {
+                "id": vid_key,
+                "title": default_title,
+                "artist": get_platform_display_name(platform),
+                "duration": probe_media_duration(str(dest_file)),
+            }
+        finally:
+            shutil.rmtree(gallery_src, ignore_errors=True)
+
     def download_audio(
         self,
         url: str,
@@ -401,14 +849,16 @@ class AudioDownloader:
         bitrate: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Downloads audio stream, converts to MP3 or native M4A, embeds thumbnail, and returns metadata."""
+        created_job_dir = False
         if output_dir:
             target_dir = Path(output_dir).resolve()
         else:
-            import os
-            target_dir = self.download_dir / f"worker_{os.getpid()}"
-            
+            target_dir = self.download_dir / f"worker_{os.getpid()}" / f"job_{uuid.uuid4().hex[:10]}"
+            created_job_dir = True
+
         target_dir.mkdir(parents=True, exist_ok=True)
 
+        platform = detect_platform(url)
         chosen_format = (audio_format or self.config.default_audio_format).lower()
         chosen_bitrate = bitrate or self.bitrate
 
@@ -427,25 +877,36 @@ class AudioDownloader:
             target_ext = "m4a"
         elif chosen_format.startswith("mp4"):
             target_ext = "mp4"
-            postprocessors = []
+            postprocessors = [
+                {
+                    "key": "FFmpegVideoRemuxer",
+                    "preferedformat": "mp4",
+                }
+            ]
 
-            height_limit = 720  # default
-            if "480" in chosen_format:
-                height_limit = 480
-            elif "720" in chosen_format:
-                height_limit = 720
-            elif "1080" in chosen_format:
-                height_limit = 1080
+            if chosen_format == "mp4_hd" or not supports_resolution_selection(platform):
+                format_spec = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+            else:
+                height_limit = 720  # default
+                if "480" in chosen_format:
+                    height_limit = 480
+                elif "720" in chosen_format:
+                    height_limit = 720
+                elif "1080" in chosen_format:
+                    height_limit = 1080
 
-            # Dual-orientation resolution specification supporting 16:9 landscape and 9:16 vertical Shorts
-            w_limit = int(height_limit * 16 / 9) + 60
-            format_spec = (
-                f"bestvideo[ext=mp4][height<=?{height_limit}][width<=?{w_limit}]+bestaudio[ext=m4a]/"
-                f"bestvideo[ext=mp4][width<=?{height_limit}][height<=?{w_limit}]+bestaudio[ext=m4a]/"
-                f"bestvideo[height<=?{height_limit}][width<=?{w_limit}]+bestaudio/"
-                f"bestvideo[width<=?{height_limit}][height<=?{w_limit}]+bestaudio/"
-                f"best[height<=?{height_limit}]/best[width<=?{height_limit}]"
-            )
+                # Dual-orientation resolution specification supporting 16:9 landscape and 9:16 vertical Shorts
+                w_limit = int(height_limit * 16 / 9) + 60
+                format_spec = (
+                    f"bestvideo[ext=mp4][height<=?{height_limit}][width<=?{w_limit}]+bestaudio[ext=m4a]/"
+                    f"bestvideo[ext=mp4][width<=?{height_limit}][height<=?{w_limit}]+bestaudio[ext=m4a]/"
+                    f"bestvideo[height<=?{height_limit}][width<=?{w_limit}]+bestaudio/"
+                    f"bestvideo[width<=?{height_limit}][height<=?{w_limit}]+bestaudio/"
+                    f"best[height<=?{height_limit}]/best[width<=?{height_limit}]"
+                )
+                if platform != "youtube":
+                    # Multi-res social platforms (FB/X/Reddit) fallback cleanly if dimensions omit metadata
+                    format_spec = f"{format_spec}/best[ext=mp4]/best"
         else:
             # Universal MP3 conversion at configured bitrate
             postprocessors = [
@@ -458,7 +919,7 @@ class AudioDownloader:
             format_spec = "ba[ext=m4a]/ba[ext=opus]/bestaudio/best"
             target_ext = "mp3"
 
-        ydl_opts = {
+        base_opts = {
             "format": format_spec,
             "outtmpl": outtmpl,
             "merge_output_format": "mp4" if target_ext == "mp4" else None,
@@ -476,63 +937,143 @@ class AudioDownloader:
             },
             "quiet": True,
             "no_warnings": True,
-            "noplaylist": True,
+            "noplaylist": platform == "youtube",
         }
-        ydl_opts = self._apply_network_options(ydl_opts, is_video=(target_ext == "mp4"))
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            try:
-                info = ydl.extract_info(url, download=True)
-            except Exception as e:
-                logger.error(f"Failed to download audio for {url}: {e}")
+        try:
+            info = self._extract_with_resilience(
+                url,
+                base_opts=base_opts,
+                download=True,
+                is_video=(target_ext == "mp4"),
+                platform=platform,
+            )
+        except Exception as e:
+            if platform != "youtube" and should_try_gallery_fallback(platform, e):
+                try:
+                    info = self._fallback_gallery_single_video(
+                        url=url,
+                        platform=platform,
+                        target_dir=target_dir,
+                        target_ext=target_ext,
+                        chosen_bitrate=chosen_bitrate,
+                        original_exc=e,
+                    )
+                except Exception as gallery_fb_exc:
+                    if created_job_dir:
+                        shutil.rmtree(target_dir, ignore_errors=True)
+                    raise gallery_fb_exc
+            else:
+                if created_job_dir:
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                logger.error(f"Failed to download media for {url}: {e}")
                 raise
 
-            if not info:
-                raise ValueError(f"Download failed for {url}")
+        if not info:
+            if created_job_dir:
+                shutil.rmtree(target_dir, ignore_errors=True)
+            raise ValueError(f"Download failed for {url}")
 
-            video_id = info.get("id", "")
-            raw_title = info.get("title", "Unknown Title")
-            raw_artist = (
-                info.get("artist")
-                or info.get("creator")
-                or info.get("uploader")
-                or "Unknown Artist"
-            )
-            display_title, artist, song_name = parse_title_and_artist(
-                raw_title, raw_artist
-            )
-            duration = int(info.get("duration") or 0)
+        # Handle multi-entry carousel wrappers returned by social extractors (IG/X/Reddit)
+        if isinstance(info.get("entries"), list):
+            entries = [e for e in info["entries"] if isinstance(e, dict)]
+            if platform != "youtube" and len(entries) > 1:
+                if created_job_dir:
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                raise ValueError("MULTI_ITEM_CAROUSEL")
+            if len(entries) == 1:
+                info = entries[0]
 
-            # Locate the output media file
-            audio_path = target_dir / f"{video_id}.{target_ext}"
-            if not audio_path.exists():
-                # Fallback: check for any audio/video file matching video_id in the directory
-                candidates = list(target_dir.glob(f"*{video_id}*.{target_ext}"))
-                if candidates:
-                    audio_path = candidates[0]
-                else:
-                    candidates_all = list(target_dir.glob(f"*{video_id}*.*"))
+        if info.get("is_live"):
+            if created_job_dir:
+                shutil.rmtree(target_dir, ignore_errors=True)
+            raise ValueError("LIVE_STREAM_UNSUPPORTED")
+
+        video_id = str(info.get("id") or "")
+        has_track_tag = bool(info.get("track"))
+        raw_title = (
+            info.get("track")
+            if (platform != "youtube" and has_track_tag and target_ext != "mp4")
+            else info.get("title")
+        ) or f"{get_platform_display_name(platform)} Video"
+        raw_artist = (
+            info.get("artist")
+            or info.get("creator")
+            or info.get("uploader")
+            or info.get("channel")
+            or "Unknown Artist"
+        )
+        display_title, artist, song_name = parse_title_and_artist(
+            raw_title, raw_artist
+        )
+        duration = _extract_duration_from_info(info)
+
+        # Locate the output media file
+        audio_path = target_dir / f"{video_id}.{target_ext}"
+        if not audio_path.exists():
+            # Fallback: check for any audio/video file matching video_id in the directory
+            candidates = list(target_dir.glob(f"*{video_id}*.{target_ext}")) if video_id else []
+            if candidates:
+                audio_path = candidates[0]
+            else:
+                candidates_all = list(target_dir.glob(f"*{video_id}*.*")) if video_id else list(target_dir.glob("*.*"))
+                audio_candidates = [
+                    c for c in candidates_all if c.suffix.lower() in [".mp3", ".m4a", ".opus", ".mp4", ".mkv", ".webm", ".mov"]
+                ]
+                if not audio_candidates:
                     audio_candidates = [
-                        c for c in candidates_all if c.suffix in [".mp3", ".m4a", ".opus", ".mp4", ".mkv", ".webm"]
+                        c for c in target_dir.glob("*.*")
+                        if c.suffix.lower() in [".mp3", ".m4a", ".opus", ".mp4", ".mkv", ".webm", ".mov"]
                     ]
-                    if audio_candidates:
-                        audio_path = audio_candidates[0]
-                    else:
-                        raise FileNotFoundError(f"Expected media file not found in {target_dir}")
+                if audio_candidates:
+                    audio_path = audio_candidates[0]
+                else:
+                    if created_job_dir:
+                        shutil.rmtree(target_dir, ignore_errors=True)
+                    raise FileNotFoundError(f"Expected media file not found in {target_dir}")
 
-            file_size = audio_path.stat().st_size
+        file_size = audio_path.stat().st_size
+        if duration == 0:
+            duration = probe_media_duration(str(audio_path))
 
-            # Locate any local candidate thumbnail left by yt-dlp on disk
-            local_candidate_thumb = None
-            for ext in [".jpg", ".jpeg", ".webp", ".png"]:
-                candidate = target_dir / f"{video_id}{ext}"
+        # Locate any local candidate thumbnail left by yt-dlp on disk
+        local_candidate_thumb = None
+        for ext in [".jpg", ".jpeg", ".webp", ".png"]:
+            for candidate in (target_dir / f"{video_id}{ext}", audio_path.with_suffix(ext)):
                 if candidate.exists():
                     local_candidate_thumb = candidate
                     break
+            if local_candidate_thumb:
+                break
+        if local_candidate_thumb is None and created_job_dir:
+            for ext in [".jpg", ".jpeg", ".webp", ".png"]:
+                matches = list(target_dir.glob(f"*{ext}"))
+                if matches:
+                    local_candidate_thumb = matches[0]
+                    break
 
-            # Resolve best square cover/album artwork (iTunes -> Deezer -> Local -> YouTube Crop)
-            thumb_target = target_dir / f"{video_id}_thumb.jpg"
-            youtube_thumb_url = info.get("thumbnail")
+        # Audio tracks get studio square artwork (music DB only when music platform or tagged track,
+        # otherwise fast square crop of post thumbnail); MP4 converts non-JPEG thumbs cleanly for Telegram.
+        thumb_target = target_dir / f"{video_id}_thumb.jpg"
+        youtube_thumb_url = info.get("thumbnail")
+        if target_ext == "mp4":
+            if local_candidate_thumb and local_candidate_thumb.exists():
+                if local_candidate_thumb.suffix.lower() in (".jpg", ".jpeg"):
+                    thumbnail_path = str(local_candidate_thumb)
+                else:
+                    thumbnail_path = resolve_album_art(
+                        artist="",
+                        song_name="",
+                        youtube_thumb_url=None,
+                        mp3_path=None,
+                        output_thumb_path=thumb_target,
+                        fallback_thumb_path=local_candidate_thumb,
+                        allow_music_db=False,
+                    )
+            else:
+                thumbnail_path = None
+        else:
+            allow_music_db = is_music_platform(platform) or has_track_tag
             thumbnail_path = resolve_album_art(
                 artist=artist,
                 song_name=song_name,
@@ -540,29 +1081,38 @@ class AudioDownloader:
                 mp3_path=audio_path,
                 output_thumb_path=thumb_target,
                 fallback_thumb_path=local_candidate_thumb,
+                allow_music_db=allow_music_db,
             )
 
-            # Embed ID3 tags and square cover art into MP3 files
-            if target_ext == "mp3" and thumbnail_path and Path(thumbnail_path).exists():
-                embed_metadata_and_artwork_to_mp3(
-                    mp3_path=audio_path,
-                    art_path=Path(thumbnail_path),
-                    title=display_title,
-                    artist=artist,
-                )
+        # Embed tags and square cover art into MP3 and M4A audio files
+        if target_ext == "mp3" and thumbnail_path and Path(thumbnail_path).exists():
+            embed_metadata_and_artwork_to_mp3(
+                mp3_path=audio_path,
+                art_path=Path(thumbnail_path),
+                title=display_title,
+                artist=artist,
+            )
+        elif target_ext == "m4a" and thumbnail_path and Path(thumbnail_path).exists():
+            embed_metadata_and_artwork_to_m4a(
+                m4a_path=audio_path,
+                art_path=Path(thumbnail_path),
+                title=display_title,
+                artist=artist,
+            )
 
-            return {
-                "id": video_id,
-                "file_path": str(audio_path),
-                "title": display_title,
-                "song_name": song_name,
-                "artist": artist,
-                "duration": duration,
-                "thumbnail_path": thumbnail_path,
-                "filesize": file_size,
-                "exceeds_limit": file_size > self.config.max_file_size_bytes,
-                "format": target_ext,
-            }
+        return {
+            "id": video_id,
+            "file_path": str(audio_path),
+            "title": display_title,
+            "song_name": song_name,
+            "artist": artist,
+            "duration": duration,
+            "thumbnail_path": thumbnail_path,
+            "filesize": file_size,
+            "exceeds_limit": file_size > self.config.max_file_size_bytes,
+            "format": target_ext,
+            "job_dir": str(target_dir) if created_job_dir else None,
+        }
 
     async def stream_playlist_tracks(
         self,
@@ -742,31 +1292,83 @@ class AudioDownloader:
                 logger.warning(f"Failed to remove file {p}: {e}")
 
 
-def format_download_error(exc: Union[Exception, str]) -> str:
-    """Formats raw yt-dlp, ffmpeg, or network exceptions into user-friendly Telegram markdown."""
+def format_download_error(exc: Union[Exception, str], platform: Optional[str] = None) -> str:
+    """Formats raw yt-dlp, gallery-dl, ffmpeg, or network exceptions into Telegram markdown."""
     err = str(exc).lower()
+    source_name = get_platform_display_name(platform) if platform else "YouTube"
+
+    # 0. Live Streams Not Supported
+    if any(k in err for k in ["live_stream_unsupported", "this live event will begin", "live stream is offline"]):
+        return (
+            "📡 *Live Streams Not Supported*\n\n"
+            f"This {source_name} broadcast is currently live and cannot be recorded.\n"
+            "💡 *Tip:* Try again after the broadcast finishes as a saved VOD."
+        )
+
+    # 0b. Facebook Stories Not Supported
+    if "facebook_story_unsupported" in err:
+        return (
+            "📖 *Facebook Stories Not Supported*\n\n"
+            "Facebook 24-hour Stories cannot be extracted publicly.\n"
+            "💡 *Tip:* Try sharing a Facebook Reel, Video post, or Photo post instead!"
+        )
 
     # 1. Age-Restricted Content (Check before general sign-in checks)
     if any(k in err for k in ["confirm your age", "age-restricted", "inappropriate for some users"]):
         return (
             "🔞 *Age-Restricted Track*\n\n"
-            "This track is age-restricted on YouTube and requires account authentication to download."
+            f"This media is age-restricted on {source_name} and requires account authentication to download."
         )
 
-    # 2. Bot Verification & Captcha
-    if any(k in err for k in ["confirm you’re not a bot", "confirm you're not a bot", "not a bot", "bot verification"]):
+    # 1b. Registered-Users / Restricted Group / Login-Only Content
+    if any(
+        k in err
+        for k in [
+            "only available for registered users",
+            "only available to registered users",
+            "registered users who follow",
+            "use --cookies",
+        ]
+    ):
         return (
-            "🛡 *Download Blocked by YouTube*\n\n"
-            "YouTube is temporarily requesting bot verification for this track.\n"
-            "💡 *Tip:* Please try another link or select a different format."
+            f"🔒 *Login Required on {source_name}*\n\n"
+            f"This {source_name} post, private group, or account is restricted to logged-in users.\n"
+            f"💡 *Tip:* Try a public link, or configure {source_name} cookies on the server if you have access."
+        )
+
+    # 2. Bot Verification, Rate-Limits & Login Walls
+    if any(
+        k in err
+        for k in [
+            "confirm you’re not a bot",
+            "confirm you're not a bot",
+            "not a bot",
+            "bot verification",
+            "http error 429",
+            "401 unauthorized",
+            "unauthorized",
+            "too many requests",
+            "rate-limit",
+            "rate limit",
+            "login required",
+            "login_required",
+            "without being logged-in",
+            "accounts/login",
+            "challenge_required",
+        ]
+    ):
+        return (
+            f"🛡 *Download Blocked by {source_name}*\n\n"
+            f"{source_name} is temporarily requesting bot verification or rate-limiting this request.\n"
+            "💡 *Tip:* Please try again shortly, try another link, or configure cookies/proxies if persistent."
         )
 
     # 3. Server Errors (HTTP 500, 502, 503, 504)
     if any(k in err for k in ["http error 500", "http error 502", "http error 503", "http error 504", "internal server error", "service unavailable"]):
         return (
-            "⚠️ *YouTube Server Issue*\n\n"
-            "YouTube's media servers returned a temporary server error (HTTP 500).\n"
-            "💡 *Tip:* Please try downloading this track again in a moment."
+            f"⚠️ *{source_name} Server Issue*\n\n"
+            f"{source_name}'s media servers returned a temporary server error (HTTP 500).\n"
+            "💡 *Tip:* Please try downloading this item again in a moment."
         )
 
     # 4. Connection & Network Timeouts
@@ -778,32 +1380,41 @@ def format_download_error(exc: Union[Exception, str]) -> str:
         )
 
     # 5. Private or Deleted Content
-    if any(k in err for k in ["private video", "this video has been removed", "video unavailable", "deleted by the uploader"]):
+    if any(k in err for k in ["private video", "this video has been removed", "video unavailable", "deleted by the uploader", "not found", "does not exist"]):
         return (
             "🔒 *Video Unavailable*\n\n"
-            "This video is private, removed, or no longer accessible on YouTube."
+            f"This post or video is private, removed, or no longer accessible on {source_name}."
         )
 
     # 6. Members-Only / Paid Content
-    if any(k in err for k in ["join this channel", "members-only", "payment required"]):
+    if any(k in err for k in ["join this channel", "members-only", "payment required", "subscribers-only"]):
         return (
             "👑 *Members-Only Content*\n\n"
-            "This track requires a YouTube channel membership to access."
+            f"This media requires a {source_name} membership or subscription to access."
         )
 
     # 7. Copyright & Region Restrictions
     if any(k in err for k in ["not available in your country", "available in your country", "copyright grounds", "contains content from", "who has blocked it", "blocked in your country"]):
         return (
             "🌍 *Region Restricted*\n\n"
-            "This video is blocked in our server's region due to copyright or geographic licensing."
+            "This media is blocked in our server's region due to copyright or geographic licensing."
         )
 
-    # 8. Format Unavailable
-    if any(k in err for k in ["requested format is not available", "no video formats found"]):
+    # 8. Format / Media Unavailable
+    if any(
+        k in err
+        for k in [
+            "requested format is not available",
+            "no video formats found",
+            "no video found",
+            "no video could be found",
+            "no media found",
+        ]
+    ):
         return (
             "🎬 *Format Unavailable*\n\n"
-            "The requested quality format is not available for this track.\n"
-            "💡 *Tip:* Try downloading in MP3 audio or 480p video."
+            "The requested media or quality format could not be extracted for this link.\n"
+            "💡 *Tip:* Try another link, switch format to MP3/Video, or configure cookies if private."
         )
 
     # 9. File Size Limit
@@ -817,20 +1428,25 @@ def format_download_error(exc: Union[Exception, str]) -> str:
     # 10. Polished Generic Fallback (NO raw terminal text)
     return (
         "❌ *Download Failed*\n\n"
-        "An unexpected error occurred while processing this track.\n"
-        "💡 *Tip:* Please try again in a moment or try another search result."
+        "An unexpected error occurred while processing this link.\n"
+        "💡 *Tip:* Please try again in a moment or try another link."
     )
 
 
-def get_short_error_reason(exc: Union[Exception, str]) -> str:
+def get_short_error_reason(exc: Union[Exception, str], platform: Optional[str] = None) -> str:
     """Returns a concise 2-4 word reason for playlist skip progress bars."""
     err = str(exc).lower()
+    source_name = get_platform_display_name(platform) if platform else "YouTube"
+    if any(k in err for k in ["live_stream_unsupported", "live stream"]):
+        return "Live stream"
     if any(k in err for k in ["500", "502", "503", "504", "server error"]):
-        return "YouTube server error"
+        return f"{source_name} server error"
     if any(k in err for k in ["unreachable", "errno 101", "timed out", "reset"]):
         return "Connection timeout"
     if any(k in err for k in ["age-restricted", "confirm your age"]):
         return "Age-restricted"
+    if any(k in err for k in ["only available for registered users", "only available to registered users", "registered users", "without being logged-in", "login required"]):
+        return "Login required"
     if any(k in err for k in ["private", "removed", "unavailable"]):
         return "Video unavailable"
     if any(k in err for k in ["members-only", "join this channel"]):
@@ -839,7 +1455,7 @@ def get_short_error_reason(exc: Union[Exception, str]) -> str:
         return "Region-blocked"
     if any(k in err for k in ["format is not available"]):
         return "Format unavailable"
-    if any(k in err for k in ["confirm you’re not a bot", "confirm you're not a bot", "bot verification"]):
+    if any(k in err for k in ["confirm you’re not a bot", "confirm you're not a bot", "bot verification", "429", "rate limit", "rate-limit"]):
         return "Bot verification required"
     return "Download error"
 

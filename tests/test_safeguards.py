@@ -151,7 +151,7 @@ async def test_50mb_size_limit_guard_aborts_upload(tmp_path):
     mock_downloader.download_audio.return_value = mock_track_data
 
     await handle_single_track(
-        "https://youtu.be/oversized",
+        "https://music.youtube.com/watch?v=oversized",
         mock_update,
         mock_context,
         mock_status,

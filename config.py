@@ -44,6 +44,21 @@ class AppConfig:
     worker_mode: bool = False
     user_rate_limit: int = 15
     user_rate_window: int = 60
+    cookies_file: Optional[str] = None
+    instagram_cookies_file: Optional[str] = None
+    tiktok_cookies_file: Optional[str] = None
+    facebook_cookies_file: Optional[str] = None
+    twitter_cookies_file: Optional[str] = None
+    youtube_cookies_files: Optional[str] = None
+    instagram_cookies_files: Optional[str] = None
+    tiktok_cookies_files: Optional[str] = None
+    facebook_cookies_files: Optional[str] = None
+    twitter_cookies_files: Optional[str] = None
+    youtube_po_token: Optional[str] = None
+    domain_min_interval_sec: float = 1.2
+    max_concurrent_metadata: int = 25
+    max_queue_depth: int = 3000
+    worker_max_jobs: int = 10
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -124,13 +139,26 @@ def load_config() -> AppConfig:
     raw_redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0").strip()
     redis_url = raw_redis_url if raw_redis_url else None
 
-    raw_cookies = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
-    youtube_cookies_file = raw_cookies if raw_cookies else None
+    raw_yt_cookies = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
+    raw_generic_cookies = os.getenv("COOKIES_FILE", "").strip()
+    cookies_file = raw_generic_cookies or raw_yt_cookies or None
+    youtube_cookies_file = raw_yt_cookies or raw_generic_cookies or None
 
-    raw_proxy = os.getenv("YOUTUBE_PROXY", "").strip()
+    instagram_cookies_file = os.getenv("INSTAGRAM_COOKIES_FILE", "").strip() or None
+    tiktok_cookies_file = os.getenv("TIKTOK_COOKIES_FILE", "").strip() or None
+    facebook_cookies_file = os.getenv("FACEBOOK_COOKIES_FILE", "").strip() or None
+    twitter_cookies_file = os.getenv("TWITTER_COOKIES_FILE", "").strip() or None
+    youtube_po_token = os.getenv("YOUTUBE_PO_TOKEN", "").strip() or None
+
+    try:
+        domain_min_interval_sec = max(0.0, float(os.getenv("DOMAIN_MIN_INTERVAL_SEC", "1.2").strip()))
+    except ValueError:
+        domain_min_interval_sec = 1.2
+
+    raw_proxy = os.getenv("PROXY_URL", "").strip() or os.getenv("YOUTUBE_PROXY", "").strip()
     youtube_proxy = raw_proxy if raw_proxy else None
 
-    raw_proxy_pool = os.getenv("YOUTUBE_PROXY_POOL", "").strip()
+    raw_proxy_pool = os.getenv("PROXY_POOL", "").strip() or os.getenv("YOUTUBE_PROXY_POOL", "").strip()
     youtube_proxy_pool = raw_proxy_pool if raw_proxy_pool else None
 
     try:
@@ -179,6 +207,27 @@ def load_config() -> AppConfig:
     except ValueError:
         user_rate_window = 60
 
+    try:
+        max_concurrent_metadata = max(1, int(os.getenv("MAX_CONCURRENT_METADATA", "25").strip()))
+    except ValueError:
+        max_concurrent_metadata = 25
+
+    try:
+        max_queue_depth = max(10, int(os.getenv("MAX_QUEUE_DEPTH", "3000").strip()))
+    except ValueError:
+        max_queue_depth = 3000
+
+    try:
+        worker_max_jobs = max(1, int(os.getenv("WORKER_MAX_JOBS", str(max(10, max_concurrent))).strip()))
+    except ValueError:
+        worker_max_jobs = max(10, max_concurrent)
+
+    youtube_cookies_files = os.getenv("YOUTUBE_COOKIES_FILES", "").strip() or None
+    instagram_cookies_files = os.getenv("INSTAGRAM_COOKIES_FILES", "").strip() or None
+    tiktok_cookies_files = os.getenv("TIKTOK_COOKIES_FILES", "").strip() or None
+    facebook_cookies_files = os.getenv("FACEBOOK_COOKIES_FILES", "").strip() or None
+    twitter_cookies_files = os.getenv("TWITTER_COOKIES_FILES", "").strip() or None
+
     return AppConfig(
         bot_token=raw_token,
         allowed_users=allowed_users,
@@ -207,6 +256,21 @@ def load_config() -> AppConfig:
         worker_mode=worker_mode,
         user_rate_limit=user_rate_limit,
         user_rate_window=user_rate_window,
+        cookies_file=cookies_file,
+        instagram_cookies_file=instagram_cookies_file,
+        tiktok_cookies_file=tiktok_cookies_file,
+        facebook_cookies_file=facebook_cookies_file,
+        twitter_cookies_file=twitter_cookies_file,
+        youtube_cookies_files=youtube_cookies_files,
+        instagram_cookies_files=instagram_cookies_files,
+        tiktok_cookies_files=tiktok_cookies_files,
+        facebook_cookies_files=facebook_cookies_files,
+        twitter_cookies_files=twitter_cookies_files,
+        youtube_po_token=youtube_po_token,
+        domain_min_interval_sec=domain_min_interval_sec,
+        max_concurrent_metadata=max_concurrent_metadata,
+        max_queue_depth=max_queue_depth,
+        worker_max_jobs=worker_max_jobs,
     )
 
 

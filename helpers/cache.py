@@ -5,12 +5,16 @@ re-delivery of previously processed songs without downloading or CPU conversion.
 """
 
 import asyncio
+from collections import OrderedDict
+import hashlib
+import inspect
 import json
 import sqlite3
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, Optional, Union
+from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple, Union
 
 from config import config as global_config
 from helpers.logger import setup_logger
@@ -49,7 +53,22 @@ class AudioCacheManager:
         self._redis_client: Optional[Any] = None
         self._is_redis_active: bool = False
         self._local_locks: Dict[str, asyncio.Lock] = {}
+        self._local_lock_waiters: Dict[str, int] = {}
         self._lock_dict_mutex = asyncio.Lock()
+
+        # Hot-path bounded TTL LRU caches (eliminate per-request SQLite disk reads)
+        self._prefs_cache: OrderedDict[int, Tuple[float, Dict[str, str]]] = OrderedDict()
+        self._max_prefs_cache = 25000
+        self._prefs_ttl_seconds = 300.0
+        self._known_sqlite_pref_users: Set[int] = set()
+
+        self._meta_cache: OrderedDict[str, Tuple[float, Dict[str, Any]]] = OrderedDict()
+        self._max_meta_cache = 5000
+        self._meta_ttl_seconds = 1800.0
+
+        self._search_cache: OrderedDict[str, Tuple[float, List[Dict[str, Any]]]] = OrderedDict()
+        self._max_search_cache = 2000
+        self._search_ttl_seconds = 900.0
 
         # Initialize SQLite schema and migration
         self._init_sqlite()
@@ -135,6 +154,12 @@ class AudioCacheManager:
                     )
                 except Exception as mig_exc:
                     logger.debug(f"Cache migration notice: {mig_exc}")
+
+                try:
+                    rows = conn.execute("SELECT DISTINCT user_id FROM user_settings").fetchall()
+                    self._known_sqlite_pref_users = {int(r[0]) for r in rows if r and r[0] is not None}
+                except Exception:
+                    self._known_sqlite_pref_users = set()
 
                 conn.commit()
         except Exception as exc:
@@ -366,11 +391,17 @@ class AudioCacheManager:
             "created_at": now,
         }
 
-        # 1. Attempt Redis write (with TTL to protect RAM)
+        # 1. Attempt Redis write (with TTL to protect RAM) and broadcast stampede completion
         if self._is_redis_active and self._redis_client:
             try:
                 key = f"tubetapper:cache:audio:{cache_key}"
                 await self._redis_client.set(key, json.dumps(record), ex=self.ttl_seconds)
+                try:
+                    await self._maybe_await(
+                        self._redis_client.publish(f"tubetapper:ready:{cache_key}", "1")
+                    )
+                except Exception:
+                    pass
                 logger.debug(f"Saved {cache_key} to Redis cache.")
             except Exception as exc:
                 logger.warning(f"Redis set error for {cache_key}: {exc}. Writing to SQLite fallback...")
@@ -424,54 +455,222 @@ class AudioCacheManager:
 
     @asynccontextmanager
     async def acquire_lock(
-        self, video_id: str, format_id: str = "mp3", timeout: int = 120
+        self,
+        video_id: str,
+        format_id: str = "mp3",
+        timeout: int = 120,
+        wait_timeout: float = 60.0,
     ) -> AsyncGenerator[bool, None]:
-        """Distributed lock context manager to protect against cache stampedes.
-
-        If multiple users request the exact same video concurrently, one acquires the lock
-        and downloads, while subsequent users wait and then retrieve the cached file_id.
-        """
+        """Distributed atomic stampede lock with Pub/Sub wakeup and Lua ownership release."""
         cache_key = f"{video_id}_{format_id}"
         lock_key = f"tubetapper:lock:audio:{cache_key}"
+        ready_channel = f"tubetapper:ready:{cache_key}"
+        lock_token = uuid.uuid4().hex
         acquired = False
+        local_lock: Optional[asyncio.Lock] = None
 
         if self._is_redis_active and self._redis_client:
             try:
-                # Redis atomic SET NX EX
-                acquired = await self._redis_client.set(lock_key, "1", nx=True, ex=timeout)
+                acquired = bool(
+                    await self._redis_client.set(lock_key, lock_token, nx=True, ex=timeout)
+                )
                 if not acquired:
-                    # Wait up to 15s to see if the other worker finishes downloading
-                    for _ in range(15):
-                        await asyncio.sleep(1.0)
-                        cached = await self.get(video_id, format_id)
-                        if cached:
-                            break
+                    await self._wait_for_stampede_completion(
+                        video_id, format_id, ready_channel, wait_timeout=wait_timeout
+                    )
             except Exception as exc:
                 logger.debug(f"Redis lock acquisition error: {exc}")
                 acquired = True
         else:
-            # Local in-memory lock fallback isolated by format
+            # Local in-memory lock fallback isolated by format with bounded reference cleanup
             async with self._lock_dict_mutex:
                 if cache_key not in self._local_locks:
                     self._local_locks[cache_key] = asyncio.Lock()
-                lock = self._local_locks[cache_key]
+                local_lock = self._local_locks[cache_key]
+                self._local_lock_waiters[cache_key] = self._local_lock_waiters.get(cache_key, 0) + 1
 
-            await lock.acquire()
+            await local_lock.acquire()
             acquired = True
 
         try:
             yield acquired
         finally:
             if self._is_redis_active and self._redis_client and acquired:
+                release_lua = (
+                    'if redis.call("get", KEYS[1]) == ARGV[1] then '
+                    'return redis.call("del", KEYS[1]) else return 0 end'
+                )
+                released_via_lua = False
                 try:
-                    await self._redis_client.delete(lock_key)
+                    eval_res = await self._maybe_await(
+                        self._redis_client.eval(release_lua, 1, lock_key, lock_token)
+                    )
+                    if isinstance(eval_res, int) and not isinstance(eval_res, bool):
+                        released_via_lua = True
                 except Exception:
                     pass
-            elif not self._is_redis_active and acquired:
+                if not released_via_lua:
+                    try:
+                        await self._maybe_await(self._redis_client.delete(lock_key))
+                    except Exception:
+                        pass
+            elif not self._is_redis_active:
                 async with self._lock_dict_mutex:
-                    lock = self._local_locks.get(cache_key)
-                    if lock and lock.locked():
-                        lock.release()
+                    if acquired and local_lock and local_lock.locked():
+                        local_lock.release()
+                    remaining = max(0, self._local_lock_waiters.get(cache_key, 1) - 1)
+                    if remaining == 0:
+                        self._local_lock_waiters.pop(cache_key, None)
+                        if local_lock and not local_lock.locked():
+                            self._local_locks.pop(cache_key, None)
+                    else:
+                        self._local_lock_waiters[cache_key] = remaining
+
+    async def _wait_for_stampede_completion(
+        self,
+        video_id: str,
+        format_id: str,
+        ready_channel: str,
+        wait_timeout: float = 60.0,
+    ) -> None:
+        """Waits via Redis Pub/Sub notification (falling back to polling) until media is cached."""
+        deadline = time.monotonic() + max(1.0, wait_timeout)
+        pubsub = None
+        if self._redis_client and hasattr(self._redis_client, "pubsub"):
+            try:
+                candidate_ps = self._redis_client.pubsub()
+                if inspect.isawaitable(candidate_ps):
+                    candidate_ps = await candidate_ps
+                if hasattr(candidate_ps, "subscribe") and hasattr(candidate_ps, "get_message"):
+                    sub_res = candidate_ps.subscribe(ready_channel)
+                    if inspect.isawaitable(sub_res):
+                        await sub_res
+                    pubsub = candidate_ps
+            except Exception:
+                pubsub = None
+
+        try:
+            # Check immediately in case cache finished before Pub/Sub subscription completed
+            if await self.get(video_id, format_id):
+                return
+
+            while time.monotonic() < deadline:
+                if pubsub is not None:
+                    try:
+                        msg = await self._maybe_await(
+                            pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                        )
+                        if isinstance(msg, dict) and msg.get("type") == "message":
+                            return
+                    except Exception:
+                        pubsub = None
+                        await asyncio.sleep(1.0)
+                else:
+                    await asyncio.sleep(1.0)
+
+                if await self.get(video_id, format_id):
+                    return
+        finally:
+            if pubsub is not None:
+                try:
+                    await self._maybe_await(pubsub.unsubscribe(ready_channel))
+                    await self._maybe_await(pubsub.close())
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _ttl_lru_get(store: OrderedDict, key: Any) -> Optional[Any]:
+        """Retrieves a non-expired value from a bounded TTL LRU dictionary."""
+        entry = store.get(key)
+        if not entry:
+            return None
+        expires_at, value = entry
+        if time.monotonic() >= expires_at:
+            store.pop(key, None)
+            return None
+        store.move_to_end(key)
+        return value
+
+    @staticmethod
+    def _ttl_lru_set(
+        store: OrderedDict, max_items: int, ttl_seconds: float, key: Any, value: Any
+    ) -> None:
+        """Stores a value in a bounded TTL LRU dictionary, evicting oldest entries when full."""
+        store[key] = (time.monotonic() + ttl_seconds, value)
+        store.move_to_end(key)
+        while len(store) > max_items:
+            store.popitem(last=False)
+
+    async def _maybe_await(self, res: Any) -> Any:
+        """Awaits coroutines/futures cleanly while gracefully handling synchronous mocks."""
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
+    def _read_user_prefs_sqlite(self, user_id: int) -> Dict[str, str]:
+        """Reads all persisted preference keys for a single user from SQLite."""
+        try:
+            with sqlite3.connect(self.sqlite_path) as conn:
+                rows = conn.execute(
+                    "SELECT setting_key, setting_value FROM user_settings WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+                return {str(k): str(v) for k, v in rows if k is not None}
+        except Exception:
+            return {}
+
+    async def get_user_preferences_bundle(self, user_id: int) -> Dict[str, str]:
+        """Fetches all user preferences with zero SQLite disk I/O on the Redis hot path."""
+        if not user_id:
+            return {}
+
+        cached = self._ttl_lru_get(self._prefs_cache, user_id)
+        if cached is not None:
+            return dict(cached)
+
+        hash_key = f"tubetapper:user:{user_id}:prefs"
+        if self._is_redis_active and self._redis_client:
+            try:
+                raw_map = await self._maybe_await(self._redis_client.hgetall(hash_key))
+                if isinstance(raw_map, dict) and raw_map:
+                    cleaned = {
+                        (k.decode("utf-8") if isinstance(k, bytes) else str(k)): (
+                            v.decode("utf-8") if isinstance(v, bytes) else str(v)
+                        )
+                        for k, v in raw_map.items()
+                    }
+                    cleaned.pop("__default__", None)
+                    self._ttl_lru_set(
+                        self._prefs_cache, self._max_prefs_cache, self._prefs_ttl_seconds, user_id, cleaned
+                    )
+                    return dict(cleaned)
+
+                if isinstance(raw_map, dict) and user_id not in self._known_sqlite_pref_users:
+                    # Negative-cache empty defaults in Redis & RAM so future bursts do 0 SQLite opens
+                    try:
+                        await self._maybe_await(self._redis_client.hset(hash_key, "__default__", "1"))
+                        await self._maybe_await(self._redis_client.expire(hash_key, 86400))
+                    except Exception:
+                        pass
+                    self._ttl_lru_set(
+                        self._prefs_cache, self._max_prefs_cache, self._prefs_ttl_seconds, user_id, {}
+                    )
+                    return {}
+            except Exception as exc:
+                logger.debug(f"Redis get_user_preferences_bundle error: {exc}")
+
+        prefs = await asyncio.to_thread(self._read_user_prefs_sqlite, user_id)
+        if self._is_redis_active and self._redis_client:
+            try:
+                payload = dict(prefs) if prefs else {"__default__": "1"}
+                await self._maybe_await(self._redis_client.hset(hash_key, mapping=payload))
+                await self._maybe_await(self._redis_client.expire(hash_key, 86400))
+            except Exception:
+                pass
+        self._ttl_lru_set(
+            self._prefs_cache, self._max_prefs_cache, self._prefs_ttl_seconds, user_id, prefs
+        )
+        return dict(prefs)
 
     async def get_user_setting(
         self, user_id: int, key: str, default: Optional[str] = None
@@ -480,46 +679,34 @@ class AudioCacheManager:
         if not user_id or not key:
             return default
 
-        # 1. Try Redis
-        if self._is_redis_active and self._redis_client:
-            try:
-                redis_key = f"tubetapper:user:{user_id}:{key}"
-                val = await self._redis_client.get(redis_key)
-                if val is not None:
-                    return val
-            except Exception as exc:
-                logger.debug(f"Redis get_user_setting error: {exc}")
-
-        # 2. Try SQLite
-        def _read_sqlite() -> Optional[str]:
-            try:
-                with sqlite3.connect(self.sqlite_path) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "SELECT setting_value FROM user_settings WHERE user_id = ? AND setting_key = ?",
-                        (user_id, key),
-                    )
-                    row = cursor.fetchone()
-                    return row[0] if row else default
-            except Exception:
-                return default
-
-        return await asyncio.to_thread(_read_sqlite)
+        bundle = await self.get_user_preferences_bundle(user_id)
+        return bundle.get(key, default)
 
     async def set_user_setting(self, user_id: int, key: str, value: str) -> None:
-        """Saves a user preference setting to Redis and SQLite."""
+        """Saves a user preference setting to in-memory LRU, Redis Hash, and SQLite."""
         if not user_id or not key:
             return
 
-        # 1. Write to Redis
+        str_val = str(value)
+        current = self._ttl_lru_get(self._prefs_cache, user_id)
+        updated = dict(current) if isinstance(current, dict) else {}
+        updated[key] = str_val
+        self._ttl_lru_set(
+            self._prefs_cache, self._max_prefs_cache, self._prefs_ttl_seconds, user_id, updated
+        )
+        self._known_sqlite_pref_users.add(user_id)
+
+        # 1. Write to Redis Hash
         if self._is_redis_active and self._redis_client:
+            hash_key = f"tubetapper:user:{user_id}:prefs"
             try:
-                redis_key = f"tubetapper:user:{user_id}:{key}"
-                await self._redis_client.set(redis_key, str(value))
+                await self._maybe_await(self._redis_client.hset(hash_key, key, str_val))
+                await self._maybe_await(self._redis_client.hdel(hash_key, "__default__"))
+                await self._maybe_await(self._redis_client.set(f"tubetapper:user:{user_id}:{key}", str_val))
             except Exception as exc:
                 logger.debug(f"Redis set_user_setting error: {exc}")
 
-        # 2. Write to SQLite
+        # 2. Write to SQLite asynchronously for permanent persistence
         def _write_sqlite() -> None:
             try:
                 with sqlite3.connect(self.sqlite_path) as conn:
@@ -528,13 +715,95 @@ class AudioCacheManager:
                         INSERT OR REPLACE INTO user_settings (user_id, setting_key, setting_value)
                         VALUES (?, ?, ?)
                         """,
-                        (user_id, key, str(value)),
+                        (user_id, key, str_val),
                     )
                     conn.commit()
             except Exception as exc:
                 logger.debug(f"SQLite set_user_setting error: {exc}")
 
         await asyncio.to_thread(_write_sqlite)
+
+    async def get_metadata_cache(self, media_key: str) -> Optional[Dict[str, Any]]:
+        """Retrieves cached extraction metadata (title/duration) by media_key."""
+        if not media_key:
+            return None
+        cached = self._ttl_lru_get(self._meta_cache, media_key)
+        if cached is not None:
+            return dict(cached)
+        if self._is_redis_active and self._redis_client:
+            try:
+                raw = await self._maybe_await(self._redis_client.get(f"tubetapper:meta:{media_key}"))
+                if isinstance(raw, str):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        self._ttl_lru_set(
+                            self._meta_cache, self._max_meta_cache, self._meta_ttl_seconds, media_key, parsed
+                        )
+                        return dict(parsed)
+            except Exception as exc:
+                logger.debug(f"Redis get_metadata_cache notice: {exc}")
+        return None
+
+    async def set_metadata_cache(
+        self, media_key: str, data: Dict[str, Any], ttl_sec: int = 1800
+    ) -> None:
+        """Caches extracted media metadata across RAM and Redis."""
+        if not media_key or not isinstance(data, dict):
+            return
+        self._ttl_lru_set(
+            self._meta_cache, self._max_meta_cache, float(ttl_sec), media_key, dict(data)
+        )
+        if self._is_redis_active and self._redis_client:
+            try:
+                await self._maybe_await(
+                    self._redis_client.set(f"tubetapper:meta:{media_key}", json.dumps(data), ex=ttl_sec)
+                )
+            except Exception as exc:
+                logger.debug(f"Redis set_metadata_cache notice: {exc}")
+
+    @staticmethod
+    def _search_cache_key(query: str) -> str:
+        normalized = " ".join(query.strip().lower().split())
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+        return f"tubetapper:search:{digest}"
+
+    async def get_search_cache(self, query: str) -> Optional[List[Dict[str, Any]]]:
+        """Retrieves cached YouTube search results for repeated queries."""
+        if not query or not query.strip():
+            return None
+        rkey = self._search_cache_key(query)
+        cached = self._ttl_lru_get(self._search_cache, rkey)
+        if cached is not None:
+            return list(cached)
+        if self._is_redis_active and self._redis_client:
+            try:
+                raw = await self._maybe_await(self._redis_client.get(rkey))
+                if isinstance(raw, str):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        self._ttl_lru_set(
+                            self._search_cache, self._max_search_cache, self._search_ttl_seconds, rkey, parsed
+                        )
+                        return list(parsed)
+            except Exception as exc:
+                logger.debug(f"Redis get_search_cache notice: {exc}")
+        return None
+
+    async def set_search_cache(
+        self, query: str, results: List[Dict[str, Any]], ttl_sec: int = 900
+    ) -> None:
+        """Caches search results in RAM and Redis."""
+        if not query or not query.strip() or not isinstance(results, list):
+            return
+        rkey = self._search_cache_key(query)
+        self._ttl_lru_set(
+            self._search_cache, self._max_search_cache, float(ttl_sec), rkey, list(results)
+        )
+        if self._is_redis_active and self._redis_client:
+            try:
+                await self._maybe_await(self._redis_client.set(rkey, json.dumps(results), ex=ttl_sec))
+            except Exception as exc:
+                logger.debug(f"Redis set_search_cache notice: {exc}")
 
     async def close(self) -> None:
         """Closes Redis connections cleanly."""

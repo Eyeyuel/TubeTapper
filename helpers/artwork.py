@@ -152,10 +152,11 @@ async def _resolve_album_art_async(
     mp3_path: Optional[Path],
     output_thumb_path: Path,
     fallback_thumb_path: Optional[Path] = None,
+    allow_music_db: bool = True,
 ) -> Optional[str]:
     search_query = f"{artist} {song_name}".strip() if artist else song_name.strip()
 
-    if search_query:
+    if allow_music_db and search_query:
         # Run iTunes and Deezer requests concurrently
         f_itunes = asyncio.create_task(fetch_itunes_artwork_async(search_query, output_thumb_path))
         f_deezer = asyncio.create_task(fetch_deezer_artwork_async(search_query, output_thumb_path))
@@ -186,7 +187,7 @@ async def _resolve_album_art_async(
     if youtube_thumb_url:
         yt_res = await crop_to_square_jpeg_async(youtube_thumb_url, output_thumb_path)
         if yt_res:
-            logger.debug("Used YouTube thumbnail cropped to 1:1 square")
+            logger.debug("Used media thumbnail cropped to 1:1 square")
             return yt_res
 
     if mp3_path and mp3_path.exists():
@@ -204,9 +205,16 @@ def resolve_album_art(
     mp3_path: Optional[Path],
     output_thumb_path: Path,
     fallback_thumb_path: Optional[Path] = None,
+    allow_music_db: bool = True,
 ) -> Optional[str]:
     return asyncio.run(_resolve_album_art_async(
-        artist, song_name, youtube_thumb_url, mp3_path, output_thumb_path, fallback_thumb_path
+        artist,
+        song_name,
+        youtube_thumb_url,
+        mp3_path,
+        output_thumb_path,
+        fallback_thumb_path,
+        allow_music_db=allow_music_db,
     ))
 
 
@@ -307,4 +315,36 @@ def embed_metadata_and_artwork_to_mp3(
             except OSError:
                 pass
     return False
+
+
+def embed_metadata_and_artwork_to_m4a(
+    m4a_path: Path,
+    art_path: Path,
+    title: str,
+    artist: str,
+) -> bool:
+    """Embeds MP4/M4A title, artist, and square cover artwork in-place via mutagen."""
+    if not m4a_path.exists() or not art_path.exists() or art_path.stat().st_size == 0:
+        return False
+
+    try:
+        from mutagen.mp4 import MP4, MP4Cover
+
+        audio = MP4(str(m4a_path))
+        if audio.tags is None:
+            audio.add_tags()
+        audio.tags["\xa9nam"] = [title]
+        audio.tags["\xa9ART"] = [artist]
+        img_fmt = (
+            MP4Cover.FORMAT_PNG
+            if art_path.suffix.lower() == ".png"
+            else MP4Cover.FORMAT_JPEG
+        )
+        audio.tags["covr"] = [MP4Cover(art_path.read_bytes(), imageformat=img_fmt)]
+        audio.save()
+        logger.debug(f"Embedded metadata and cover art in-place via mutagen for {m4a_path.name}")
+        return True
+    except Exception as exc:
+        logger.debug(f"Mutagen M4A tagging skipped: {exc}")
+        return False
 
