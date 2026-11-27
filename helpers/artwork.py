@@ -11,6 +11,7 @@ import asyncio
 import httpx
 
 from helpers.logger import setup_logger
+from helpers.platforms import is_safe_public_url
 
 logger = setup_logger("artwork")
 
@@ -41,10 +42,27 @@ async def crop_to_square_jpeg_async(source_input: str, output_path: Path) -> Opt
         is_url = str(source_input).startswith("http://") or str(source_input).startswith("https://")
 
         if is_url:
+            src_url = str(source_input)
+            if not is_safe_public_url(src_url):
+                return None
             try:
-                async with httpx.AsyncClient(timeout=2.0, follow_redirects=True) as client:
-                    resp = await client.get(str(source_input))
-                    if resp.status_code == 200 and resp.content:
+                async with httpx.AsyncClient(timeout=2.0, follow_redirects=False) as client:
+                    current_url = src_url
+                    resp = None
+                    for _ in range(3):
+                        resp = await client.get(current_url)
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location")
+                            if not loc:
+                                resp = None
+                                break
+                            nxt = urllib.parse.urljoin(current_url, loc)
+                            if not is_safe_public_url(nxt):
+                                return None
+                            current_url = nxt
+                            continue
+                        break
+                    if resp and resp.status_code == 200 and resp.content:
                         proc = await asyncio.create_subprocess_exec(
                             "ffmpeg", "-y", "-i", "pipe:0",
                             "-an", "-vf", "crop=min(iw\\,ih):min(iw\\,ih),scale=320:320",

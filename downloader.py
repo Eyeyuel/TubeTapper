@@ -30,7 +30,11 @@ from helpers.artwork import (
     embed_metadata_and_artwork_to_mp3,
     resolve_album_art,
 )
-from helpers.gallery import download_gallery_media_sync, should_try_gallery_fallback
+from helpers.gallery import (
+    download_gallery_media_sync,
+    fetch_reddit_submission_fallback_sync,
+    should_try_gallery_fallback,
+)
 from helpers.logger import setup_logger
 from helpers.metrics import metrics
 from helpers.platforms import (
@@ -526,6 +530,31 @@ class AudioDownloader:
             )
         except Exception as e:
             logger.warning(f"Failed to extract info via yt-dlp for {url}: {e}")
+            if platform == "reddit":
+                reddit_meta = fetch_reddit_submission_fallback_sync(
+                    url,
+                    cookies_file=resolve_cookies_for_platform("reddit", self.config),
+                    proxy=proxy_manager.get_proxy() or self.config.youtube_proxy,
+                )
+                if reddit_meta:
+                    imgs = reddit_meta.get("images") or []
+                    has_vid = bool(reddit_meta.get("video_hls_url") or reddit_meta.get("video_fallback_url"))
+                    if imgs and not has_vid:
+                        raise ValueError("MULTI_ITEM_CAROUSEL" if len(imgs) > 1 else "This post contains only images") from e
+                    display_title, artist, song_name = parse_title_and_artist(
+                        reddit_meta["title"], reddit_meta["artist"]
+                    )
+                    return {
+                        "id": reddit_meta["id"],
+                        "title": display_title,
+                        "song_name": song_name,
+                        "artist": artist,
+                        "duration": int(reddit_meta.get("duration") or 0),
+                        "thumbnail_url": reddit_meta.get("thumbnail"),
+                        "webpage_url": reddit_meta.get("webpage_url", url),
+                        "is_live": False,
+                        "filesize_approx": 0,
+                    }
             if oembed_data:
                 raw_title = oembed_data.get("title", "YouTube Video")
                 raw_artist = oembed_data.get("author_name", "Unknown Artist")
@@ -949,25 +978,62 @@ class AudioDownloader:
                 platform=platform,
             )
         except Exception as e:
-            if platform != "youtube" and should_try_gallery_fallback(platform, e):
-                try:
-                    info = self._fallback_gallery_single_video(
-                        url=url,
-                        platform=platform,
-                        target_dir=target_dir,
-                        target_ext=target_ext,
-                        chosen_bitrate=chosen_bitrate,
-                        original_exc=e,
-                    )
-                except Exception as gallery_fb_exc:
+            if platform == "reddit":
+                reddit_meta = fetch_reddit_submission_fallback_sync(
+                    url,
+                    cookies_file=resolve_cookies_for_platform("reddit", self.config),
+                    proxy=proxy_manager.get_proxy() or self.config.youtube_proxy,
+                )
+                if reddit_meta:
+                    imgs = reddit_meta.get("images") or []
+                    stream_url = reddit_meta.get("video_hls_url") or reddit_meta.get("video_fallback_url")
+                    if imgs and not stream_url:
+                        if created_job_dir:
+                            shutil.rmtree(target_dir, ignore_errors=True)
+                        raise ValueError("MULTI_ITEM_CAROUSEL" if len(imgs) > 1 else "This post contains only images") from e
+                    if stream_url:
+                        try:
+                            stream_opts = dict(base_opts)
+                            stream_opts["outtmpl"] = str(target_dir / f"{reddit_meta['id']}.%(ext)s")
+                            info = self._extract_with_resilience(
+                                stream_url,
+                                base_opts=stream_opts,
+                                download=True,
+                                is_video=(target_ext == "mp4"),
+                                platform="other",
+                            )
+                            if isinstance(info, dict):
+                                info["id"] = reddit_meta["id"]
+                                info["title"] = reddit_meta["title"]
+                                info["uploader"] = reddit_meta["artist"]
+                                if reddit_meta.get("duration") and not info.get("duration"):
+                                    info["duration"] = reddit_meta["duration"]
+                                if reddit_meta.get("thumbnail") and not info.get("thumbnail"):
+                                    info["thumbnail"] = reddit_meta["thumbnail"]
+                                e = None
+                        except Exception as stream_exc:
+                            logger.debug(f"Reddit stream URL fallback failed for {url}: {stream_exc}")
+
+            if e is not None:
+                if platform != "youtube" and should_try_gallery_fallback(platform, e):
+                    try:
+                        info = self._fallback_gallery_single_video(
+                            url=url,
+                            platform=platform,
+                            target_dir=target_dir,
+                            target_ext=target_ext,
+                            chosen_bitrate=chosen_bitrate,
+                            original_exc=e,
+                        )
+                    except Exception as gallery_fb_exc:
+                        if created_job_dir:
+                            shutil.rmtree(target_dir, ignore_errors=True)
+                        raise gallery_fb_exc
+                else:
                     if created_job_dir:
                         shutil.rmtree(target_dir, ignore_errors=True)
-                    raise gallery_fb_exc
-            else:
-                if created_job_dir:
-                    shutil.rmtree(target_dir, ignore_errors=True)
-                logger.error(f"Failed to download media for {url}: {e}")
-                raise
+                    logger.error(f"Failed to download media for {url}: {e}")
+                    raise
 
         if not info:
             if created_job_dir:
@@ -1327,13 +1393,31 @@ def format_download_error(exc: Union[Exception, str], platform: Optional[str] = 
             "only available for registered users",
             "only available to registered users",
             "registered users who follow",
+            "account authentication is required",
+            "quarantined subreddit",
+            "private subreddit",
+            "unable to access the reddit api",
             "use --cookies",
+            "media/set/?set=",
         ]
     ):
+        if platform == "reddit":
+            if any(k in err for k in ("quarantined subreddit", "private subreddit")):
+                return (
+                    "🔒 *Restricted Reddit Subreddit*\n\n"
+                    "This subreddit is private or quarantined and requires an approved Reddit account.\n"
+                    "💡 *Tip:* Try a link from a public subreddit instead."
+                )
+            return (
+                "🔒 *Reddit Access Restricted*\n\n"
+                "Reddit is currently blocking anonymous access to this post or requires a logged-in account to view it.\n"
+                "💡 *Tip:* Please try another public Reddit link or try again later."
+            )
         return (
             f"🔒 *Login Required on {source_name}*\n\n"
-            f"This {source_name} post, private group, or account is restricted to logged-in users.\n"
-            f"💡 *Tip:* Try a public link, or configure {source_name} cookies on the server if you have access."
+            f"This {source_name} link cannot be extracted because {source_name} requires authentication "
+            "(it may be a friends-only post, private group, or login-gated account).\n"
+            "💡 *Tip:* Please send a *public post or public Reel* instead!"
         )
 
     # 2. Bot Verification, Rate-Limits & Login Walls
@@ -1359,8 +1443,8 @@ def format_download_error(exc: Union[Exception, str], platform: Optional[str] = 
     ):
         return (
             f"🛡 *Download Blocked by {source_name}*\n\n"
-            f"{source_name} is temporarily requesting bot verification or rate-limiting this request.\n"
-            "💡 *Tip:* Please try again shortly, try another link, or configure cookies/proxies if persistent."
+            f"{source_name} is temporarily rate-limiting or requesting verification for this link.\n"
+            "💡 *Tip:* Make sure this is a *public post or public Reel*, or try again in a moment."
         )
 
     # 3. Server Errors (HTTP 500, 502, 503, 504)
@@ -1414,7 +1498,22 @@ def format_download_error(exc: Union[Exception, str], platform: Optional[str] = 
         return (
             "🎬 *Format Unavailable*\n\n"
             "The requested media or quality format could not be extracted for this link.\n"
-            "💡 *Tip:* Try another link, switch format to MP3/Video, or configure cookies if private."
+            "💡 *Tip:* Make sure this is a *public post or Reel*, or try switching format / another link."
+        )
+
+    # 8b. Unsupported / Restricted Social URL (e.g., Facebook photo.php or friends-only post)
+    if any(k in err for k in ["unsupported url", "no media files extracted"]):
+        if platform == "facebook":
+            return (
+                "🔒 *Facebook Authentication Required*\n\n"
+                "This Facebook post or photo cannot be extracted publicly because Facebook requires authentication for it "
+                "(for example, a friend's post or private album).\n"
+                "💡 *Tip:* Please send a *public Facebook post, public video, or public Reel* instead!"
+            )
+        return (
+            f"⚠️ *Unsupported or Restricted {source_name} Link*\n\n"
+            f"No downloadable public media was found at this {source_name} link (it may be private, removed, or require login).\n"
+            "💡 *Tip:* Please send a direct link to a *public post, video, Reel, or photo*."
         )
 
     # 9. File Size Limit
@@ -1445,7 +1544,21 @@ def get_short_error_reason(exc: Union[Exception, str], platform: Optional[str] =
         return "Connection timeout"
     if any(k in err for k in ["age-restricted", "confirm your age"]):
         return "Age-restricted"
-    if any(k in err for k in ["only available for registered users", "only available to registered users", "registered users", "without being logged-in", "login required"]):
+    if any(
+        k in err
+        for k in [
+            "only available for registered users",
+            "only available to registered users",
+            "registered users",
+            "account authentication is required",
+            "quarantined subreddit",
+            "private subreddit",
+            "unable to access the reddit api",
+            "without being logged-in",
+            "login required",
+            "media/set/?set=",
+        ]
+    ):
         return "Login required"
     if any(k in err for k in ["private", "removed", "unavailable"]):
         return "Video unavailable"

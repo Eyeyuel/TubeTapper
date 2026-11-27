@@ -988,6 +988,166 @@ async def test_facebook_stories_rejected_gracefully(tmp_path):
         dl.download_audio("https://www.facebook.com/stories/123456/7890/")
 
 
+def test_facebook_unsupported_and_empty_set_auth_error_messages():
+    """Friends-only / photo.php Unsupported URL and gallery-dl empty media/set 404 show clear Facebook auth guidance."""
+    from downloader import format_download_error, get_short_error_reason
+
+    msg_unsupported = format_download_error(
+        "ERROR: Unsupported URL: https://web.facebook.com/photo.php?fbid=122237494700501409&set=a.122101",
+        platform="facebook",
+    )
+    assert "Facebook Authentication Required" in msg_unsupported
+    assert "public Facebook post" in msg_unsupported
+
+    msg_empty_set = format_download_error(
+        "gallery-dl exited with code 4: [facebook][error] HttpError: '404 Not Found' for 'https://www.facebook.com/media/set/?set='",
+        platform="facebook",
+    )
+    assert "Login Required on Facebook" in msg_empty_set
+    assert "public post or public Reel" in msg_empty_set
+    assert get_short_error_reason("HttpError: 404 for https://www.facebook.com/media/set/?set=", platform="facebook") == "Login required"
+
+
+@pytest.mark.asyncio
+async def test_reddit_share_links_old_json_video_and_gallery_fallback_and_errors(tmp_path):
+    """Reddit /s/ share links resolve, old.reddit JSON rescues blocked videos/galleries, and Reddit errors stay accurate."""
+    from downloader import format_download_error, get_short_error_reason
+    from helpers.gallery import (
+        _extract_reddit_media_fields,
+        extract_gallery_or_carousel,
+        fetch_reddit_submission_fallback_sync,
+    )
+    from helpers.platforms import is_shortlink_url, resolve_and_validate_redirect
+
+    # 1. Reddit mobile /s/ share links are detected and resolved
+    assert is_shortlink_url("https://www.reddit.com/r/pics/s/AbCdEf1234") is True
+    assert is_shortlink_url("https://www.reddit.com/r/pics/comments/1abc2d/title/") is False
+
+    s_302 = MagicMock(status_code=302, headers={"location": "https://www.reddit.com/r/videos/comments/1abc2d/cool/"})
+    done_200 = MagicMock(status_code=200, headers={})
+    mock_client = MagicMock()
+    mock_client.head = AsyncMock(side_effect=[s_302, done_200])
+    mock_client.get = AsyncMock(return_value=done_200)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("helpers.platforms.httpx.AsyncClient", return_value=mock_client):
+        resolved = await resolve_and_validate_redirect("https://www.reddit.com/r/videos/s/AbCdEf1234")
+    assert resolved == "https://www.reddit.com/r/videos/comments/1abc2d/cool/"
+
+    # 2. _extract_reddit_media_fields handles crossposted video & multi-image gallery HTML entities
+    crosspost = {
+        "crosspost_parent_list": [
+            {
+                "secure_media": {
+                    "reddit_video": {
+                        "hls_url": "https://v.redd.it/xyz/HLSPlaylist.m3u8?a=1&amp;b=2",
+                        "fallback_url": "https://v.redd.it/xyz/DASH_720.mp4",
+                        "duration": 18,
+                    }
+                },
+                "thumbnail": "https://b.thumbs.redditmedia.com/thumb.jpg",
+            }
+        ]
+    }
+    hls, fb_v, imgs, dur, th = _extract_reddit_media_fields(crosspost)
+    assert hls == "https://v.redd.it/xyz/HLSPlaylist.m3u8?a=1&b=2"
+    assert fb_v == "https://v.redd.it/xyz/DASH_720.mp4"
+    assert dur == 18
+    assert th == "https://b.thumbs.redditmedia.com/thumb.jpg"
+
+    gallery_post = {
+        "is_gallery": True,
+        "gallery_data": {"items": [{"media_id": "m2"}, {"media_id": "m1"}]},
+        "media_metadata": {
+            "m1": {"s": {"u": "https://preview.redd.it/1.jpg?auto=webp&amp;s=abc"}},
+            "m2": {"s": {"u": "https://preview.redd.it/2.jpg?auto=webp&amp;s=def"}},
+        },
+    }
+    _, _, g_imgs, _, _ = _extract_reddit_media_fields(gallery_post)
+    assert g_imgs == [
+        "https://preview.redd.it/2.jpg?auto=webp&s=def",
+        "https://preview.redd.it/1.jpg?auto=webp&s=abc",
+    ]
+
+    # 3. downloader fallback recovers video when yt-dlp's RedditIE hits HTML/JSONDecodeError login prompt
+    cfg = AppConfig(bot_token="test", download_dir=tmp_path, domain_min_interval_sec=0.0)
+    dl = AudioDownloader(config=cfg)
+    reddit_video_meta = {
+        "id": "1abc2d",
+        "title": "Cool Clip",
+        "artist": "poster",
+        "duration": 18,
+        "thumbnail": None,
+        "video_hls_url": "https://v.redd.it/xyz/HLSPlaylist.m3u8",
+        "video_fallback_url": "https://v.redd.it/xyz/DASH_720.mp4",
+        "images": [],
+        "webpage_url": "https://www.reddit.com/r/videos/comments/1abc2d/",
+    }
+    with patch.object(dl, "_extract_with_resilience", side_effect=RuntimeError("Account authentication is required. Use --cookies")), \
+         patch("downloader.fetch_reddit_submission_fallback_sync", return_value=reddit_video_meta):
+        info = dl.get_video_info("https://www.reddit.com/r/videos/comments/1abc2d/cool/")
+    assert info["title"] == "Cool Clip"
+    assert info["duration"] == 18
+
+    (tmp_path / "1abc2d.mp4").write_bytes(b"MP4")
+    call_urls = []
+
+    def fake_extract(u, **kwargs):
+        call_urls.append(u)
+        if "reddit.com" in u:
+            raise RuntimeError("Account authentication is required. Use --cookies")
+        return {"id": "HLSPlaylist", "title": "HLS", "duration": 18}
+
+    with patch.object(dl, "_extract_with_resilience", side_effect=fake_extract), \
+         patch("downloader.fetch_reddit_submission_fallback_sync", return_value=reddit_video_meta):
+        res = dl.download_audio("https://www.reddit.com/r/videos/comments/1abc2d/cool/", output_dir=tmp_path, audio_format="mp4_720")
+    assert res["duration"] == 18
+    assert "v.redd.it" in call_urls[-1]
+
+    # 4. extract_gallery_or_carousel falls back to old.reddit JSON gallery when gallery-dl fails
+    assert should_try_gallery_fallback("reddit", RuntimeError("Account authentication is required")) is True
+
+    async def fail_primary(**kwargs):
+        raise RuntimeError("403 Forbidden")
+
+    def fake_cdn_dl(asset_url, dest_path, **kwargs):
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(b"IMG")
+        return dest_path
+
+    reddit_json_resp = MagicMock(
+        status_code=200,
+        json=MagicMock(return_value=[{"data": {"children": [{"data": {"id": "gal1", "title": "Pics", "author": "u1", **gallery_post}}]}}]),
+    )
+    mock_rx = MagicMock()
+    mock_rx.get = MagicMock(return_value=reddit_json_resp)
+    mock_rx.__enter__ = MagicMock(return_value=mock_rx)
+    mock_rx.__exit__ = MagicMock(return_value=False)
+
+    with patch("helpers.gallery.httpx.Client", return_value=mock_rx), \
+         patch("helpers.gallery._download_cdn_asset_sync", side_effect=fake_cdn_dl):
+        gal_res = await extract_gallery_or_carousel(
+            url="https://www.reddit.com/gallery/gal1",
+            output_dir=tmp_path / "gal",
+            primary_fn=fail_primary,
+        )
+    assert len(gal_res["images"]) == 2
+
+    # 5. Accurate Reddit error messages (zero Facebook "private group" copy leaking)
+    rd_msg = format_download_error("Account authentication is required. Use --cookies", platform="reddit")
+    assert "Reddit Access Restricted" in rd_msg
+    assert "private group" not in rd_msg
+    assert "cookies" not in rd_msg.lower()
+    assert "on the server" not in rd_msg.lower()
+    assert get_short_error_reason("Account authentication is required", platform="reddit") == "Login required"
+
+    q_msg = format_download_error("Quarantined subreddit; an account that has opted in is required. Use --cookies", platform="reddit")
+    assert "Restricted Reddit Subreddit" in q_msg
+
+
+
+
 
 
 

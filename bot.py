@@ -576,7 +576,7 @@ def _build_help_panel() -> Tuple[str, InlineKeyboardMarkup]:
         "• *Links:* Paste any YouTube, TikTok, Instagram, Facebook, X/Twitter, Reddit, Twitch, Vimeo, or SoundCloud URL (videos, reels, music & photo carousels).\n"
         "• *Formats:* Audio in *MP3 (192k / 320k HQ)* or *Native M4A*; Video & Reels in *MP4 (480p / 720p HD / 1080p FHD)*.\n"
         "• *Settings:* Use /settings to switch modes (`Smart Auto`, `Ask Every Time`, `Always Audio`, `Always Video`).\n\n"
-        "> ⚠️ *Important:* Private/login-walled posts and dynamic YouTube 'My Mix' links may require server cookies.\n\n"
+        "> ⚠️ *Note:* Private or login-only posts cannot be downloaded. Dynamic YouTube 'My Mix' links are capped safely.\n\n"
         "⚙️ *Specifications:*\n"
         f"• Max file size: {config.max_file_size_mb} MB\n"
         f"• Playlist limit: {config.max_playlist_tracks} tracks\n"

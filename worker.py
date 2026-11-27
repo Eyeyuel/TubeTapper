@@ -57,6 +57,8 @@ PERMANENT_ERROR_KEYWORDS = (
     "only available for registered users",
     "only available to registered users",
     "registered users who follow",
+    "quarantined subreddit",
+    "private subreddit",
     "join this channel",
     "members-only",
     "payment required",

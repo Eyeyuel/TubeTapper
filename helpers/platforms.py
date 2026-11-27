@@ -324,6 +324,8 @@ def is_shortlink_url(url: str) -> bool:
             return True
         if (_host_matches_domain(host, "facebook.com") or _host_matches_domain(host, "fb.com")) and path.startswith("/share/"):
             return True
+        if _host_matches_domain(host, "reddit.com") and "/s/" in path:
+            return True
         return False
     except Exception:
         return False
@@ -333,7 +335,7 @@ def _is_login_redirect_target(url: str) -> bool:
     """Returns True if a redirect landed on a platform login gate rather than canonical media."""
     try:
         path = (urlparse(url).path or "").strip().lower()
-        return path.startswith(("/accounts/login", "/login"))
+        return path.startswith(("/accounts/login", "/account/login", "/login"))
     except Exception:
         return False
 

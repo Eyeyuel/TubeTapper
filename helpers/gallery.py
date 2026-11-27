@@ -1,12 +1,15 @@
 """Fallback gallery & photo-carousel downloader powered by gallery-dl."""
 
 import asyncio
+import html
+import http.cookiejar
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import yt_dlp
@@ -47,7 +50,13 @@ def should_try_gallery_fallback(platform: str, exc: Any) -> bool:
     if not is_gallery_capable_platform(platform):
         return False
     err = str(exc).lower()
-    return any(trigger in err for trigger in GALLERY_FALLBACK_TRIGGERS)
+    if any(trigger in err for trigger in GALLERY_FALLBACK_TRIGGERS):
+        return True
+    if platform == "reddit" and any(
+        k in err for k in ("account authentication is required", "unable to access the reddit api", "http error 403")
+    ):
+        return True
+    return False
 
 
 def _build_gallery_command(
@@ -466,6 +475,225 @@ async def download_carousel_via_ytdlp(
     )
 
 
+_REDDIT_SLUG_RE = re.compile(
+    r"^/(?:(?:r|u|user)/([A-Za-z0-9_.-]+)/)?(comments|gallery)/([A-Za-z0-9]+)",
+    re.IGNORECASE,
+)
+
+
+def _load_netscape_cookies(cookies_file: Optional[str]) -> Optional[http.cookiejar.MozillaCookieJar]:
+    """Safely loads optional Netscape cookies for httpx requests."""
+    if not cookies_file:
+        return None
+    p = Path(cookies_file)
+    if not p.exists() or not p.is_file():
+        return None
+    jar = http.cookiejar.MozillaCookieJar()
+    try:
+        jar.load(str(p), ignore_discard=True, ignore_expires=True)
+        return jar
+    except Exception:
+        return None
+
+
+def _extract_reddit_media_fields(post_data: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], List[str], int, Optional[str]]:
+    """Extracts (hls_url, fallback_video_url, image_urls, duration, thumb_url) from a Reddit submission dict."""
+    if not isinstance(post_data, dict):
+        return None, None, [], 0, None
+
+    # Unwrap crosspost if parent carries the media
+    crossposts = post_data.get("crosspost_parent_list")
+    source_data = post_data
+    if isinstance(crossposts, list) and crossposts and isinstance(crossposts[0], dict):
+        has_own_video = bool((post_data.get("secure_media") or post_data.get("media") or {}).get("reddit_video"))
+        if not has_own_video and not post_data.get("is_gallery") and not post_data.get("gallery_data"):
+            source_data = crossposts[0]
+
+    reddit_video = (source_data.get("secure_media") or source_data.get("media") or {}).get("reddit_video")
+    hls_url: Optional[str] = None
+    fallback_url: Optional[str] = None
+    duration = 0
+    if isinstance(reddit_video, dict):
+        raw_hls = html.unescape(str(reddit_video.get("hls_url") or "")).strip()
+        raw_fb = html.unescape(str(reddit_video.get("fallback_url") or "")).strip()
+        if raw_hls and is_safe_public_url(raw_hls):
+            hls_url = raw_hls
+        if raw_fb and is_safe_public_url(raw_fb):
+            fallback_url = raw_fb
+        try:
+            duration = max(0, round(float(reddit_video.get("duration") or 0)))
+        except (TypeError, ValueError):
+            duration = 0
+
+    images: List[str] = []
+    if source_data.get("is_gallery") and isinstance(source_data.get("media_metadata"), dict):
+        media_meta = source_data["media_metadata"]
+        items = (source_data.get("gallery_data") or {}).get("items") or []
+        ordered_ids = [item.get("media_id") for item in items if isinstance(item, dict) and item.get("media_id")]
+        if not ordered_ids:
+            ordered_ids = list(media_meta.keys())
+        for mid in ordered_ids:
+            meta = media_meta.get(mid)
+            if not isinstance(meta, dict):
+                continue
+            s_obj = meta.get("s") or {}
+            raw_u = html.unescape(str(s_obj.get("u") or s_obj.get("gif") or "")).strip()
+            if raw_u and is_safe_public_url(raw_u):
+                images.append(raw_u)
+
+    if not images and not hls_url and not fallback_url:
+        direct_url = html.unescape(str(source_data.get("url_overridden_by_dest") or source_data.get("url") or "")).strip()
+        lower_clean = direct_url.split("?", 1)[0].lower()
+        if direct_url and is_safe_public_url(direct_url):
+            if lower_clean.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) or source_data.get("post_hint") == "image":
+                images.append(direct_url)
+
+    thumb_url: Optional[str] = None
+    raw_thumb = html.unescape(str(source_data.get("thumbnail") or "")).strip()
+    if raw_thumb.startswith(("http://", "https://")) and is_safe_public_url(raw_thumb):
+        thumb_url = raw_thumb
+
+    return hls_url, fallback_url, images, duration, thumb_url
+
+
+def fetch_reddit_submission_fallback_sync(
+    url: str,
+    cookies_file: Optional[str] = None,
+    proxy: Optional[str] = None,
+    timeout: float = 10.0,
+) -> Optional[Dict[str, Any]]:
+    """Queries old.reddit.com / www.reddit.com JSON cleanly when yt-dlp's RedditIE hits a non-JSON block."""
+    if detect_platform(url) != "reddit" or not is_safe_public_url(url):
+        return None
+    parsed = urlparse(url)
+    match = _REDDIT_SLUG_RE.match(parsed.path or "")
+    if not match:
+        return None
+    sub, kind, post_id = match.groups()
+    if kind.lower() == "gallery":
+        slug = f"comments/{post_id}"
+    elif sub:
+        slug = f"r/{sub}/comments/{post_id}"
+    else:
+        slug = f"comments/{post_id}"
+
+    jar = _load_netscape_cookies(cookies_file)
+    headers = {
+        "User-Agent": "linux:TubeTapperMediaBot:1.0 (by /u/tubetapper_bot)",
+        "Accept": "application/json",
+    }
+    client_kwargs: Dict[str, Any] = {
+        "timeout": timeout,
+        "follow_redirects": False,
+        "headers": headers,
+    }
+    if proxy:
+        client_kwargs["proxy"] = proxy
+    if jar is not None:
+        client_kwargs["cookies"] = jar
+
+    endpoints = (
+        f"https://old.reddit.com/{slug}/.json?raw_json=1",
+        f"https://www.reddit.com/{slug}/.json?raw_json=1",
+    )
+    payload: Any = None
+    try:
+        with httpx.Client(**client_kwargs) as client:
+            for endpoint in endpoints:
+                current = endpoint
+                resp = None
+                for _ in range(3):
+                    resp = client.get(current)
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            break
+                        nxt = urljoin(current, loc)
+                        if not is_safe_public_url(nxt):
+                            return None
+                        current = nxt
+                        continue
+                    break
+                if resp is not None and resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                        if isinstance(data, list) and data and isinstance(data[0], dict):
+                            payload = data
+                            break
+                    except Exception:
+                        continue
+    except Exception as exc:
+        logger.debug(f"Reddit JSON fallback skipped for {url}: {exc}")
+        return None
+
+    if not payload:
+        return None
+
+    children = ((payload[0].get("data") or {}).get("children") or [])
+    if not children or not isinstance(children[0], dict):
+        return None
+    post_data = children[0].get("data")
+    if not isinstance(post_data, dict):
+        return None
+
+    hls_url, fallback_url, images, duration, thumb_url = _extract_reddit_media_fields(post_data)
+    if not hls_url and not fallback_url and not images:
+        return None
+
+    return {
+        "id": str(post_data.get("id") or post_id),
+        "title": str(post_data.get("title") or "Reddit Media"),
+        "artist": str(post_data.get("author") or "Reddit"),
+        "duration": duration,
+        "thumbnail": thumb_url,
+        "video_hls_url": hls_url,
+        "video_fallback_url": fallback_url,
+        "images": images,
+        "webpage_url": f"https://www.reddit.com/{slug}/",
+    }
+
+
+def download_reddit_gallery_sync(
+    url: str,
+    output_dir: Path,
+    cookies_file: Optional[str] = None,
+    proxy: Optional[str] = None,
+    max_items: int = 20,
+    max_file_size_mb: int = 50,
+) -> Dict[str, Any]:
+    """Downloads Reddit photo posts, galleries, or single videos via Reddit JSON fallback."""
+    sub = fetch_reddit_submission_fallback_sync(url, cookies_file=cookies_file, proxy=proxy)
+    if not sub:
+        raise FileNotFoundError(f"Reddit submission metadata unavailable for {url}")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = max(1, max_file_size_mb) * 1024 * 1024
+    headers = {"User-Agent": "linux:TubeTapperMediaBot:1.0"}
+
+    images = sub.get("images") or []
+    for idx, img_url in enumerate(images[:max_items], start=1):
+        _download_cdn_asset_sync(
+            img_url,
+            output_dir / f"{idx:03d}_{sub['id']}.jpg",
+            headers=headers,
+            proxy=proxy,
+            max_bytes=max_bytes,
+            expect_image=True,
+        )
+
+    if not images and sub.get("video_fallback_url"):
+        _download_cdn_asset_sync(
+            sub["video_fallback_url"],
+            output_dir / f"001_{sub['id']}.mp4",
+            headers=headers,
+            proxy=proxy,
+            max_bytes=max_bytes,
+            expect_image=False,
+        )
+
+    return _collect_gallery_results(url, output_dir, max_items=max_items)
+
+
 async def extract_gallery_or_carousel(
     url: str,
     output_dir: Path,
@@ -475,8 +703,9 @@ async def extract_gallery_or_carousel(
     max_file_size_mb: int = 50,
     primary_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Extracts photo/video carousels via gallery-dl first, falling back to yt-dlp web extraction on 401/errors."""
+    """Extracts photo/video carousels via gallery-dl first, falling back cleanly per platform."""
     loader = primary_fn or download_gallery_media
+    platform = detect_platform(url)
     try:
         return await loader(
             url=url,
@@ -487,9 +716,21 @@ async def extract_gallery_or_carousel(
             max_file_size_mb=max_file_size_mb,
         )
     except Exception as primary_exc:
-        if detect_platform(url) == "facebook":
+        if platform == "facebook":
             # yt-dlp's FacebookIE only extracts video metadata, not Facebook photo albums
             raise primary_exc
+        if platform == "reddit":
+            logger.info(f"Primary Reddit extractor failed ({primary_exc}); trying Reddit JSON fallback.")
+            shutil.rmtree(output_dir, ignore_errors=True)
+            return await asyncio.to_thread(
+                download_reddit_gallery_sync,
+                url,
+                output_dir,
+                cookies_file,
+                proxy,
+                max_items,
+                max_file_size_mb,
+            )
         logger.info(
             f"Primary gallery extractor unavailable for {url} ({primary_exc}); trying yt-dlp carousel fallback."
         )
